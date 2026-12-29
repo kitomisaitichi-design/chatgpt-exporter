@@ -59,32 +59,93 @@ export async function resolveBackupFolder(selected,key,{maxDepth=4,maxDirectorie
   if(first.layout || direct)return {root:selected,path:selected.name,created:false,metadata:first,checked,truncated,legacy:true};
   const root=await selected.getDirectoryHandle(expected,{create:true});return {root,path:selected.name+'/'+expected,created:true,metadata:await marker(root,key),checked,truncated};
 }
-export async function* walkLocalFiles(start,{maxDepth=12,maxFiles=50000,maxDirectories=5000,exclude=()=>false,acceptDirectory=async()=>true,stats={},onProgress=()=>{}}={}){
+export async function* walkLocalFiles(start,{maxDepth=12,maxFiles=50000,maxDirectories=5000,exclude=()=>false,acceptDirectory=async()=>true,prepareDirectory=null,stats={},onProgress=()=>{}}={}){
   Object.assign(stats,{files:0,directories:0,truncated:false,errors:0});const queue=[{dir:start,path:'',depth:0}];
-  while(queue.length){const {dir,path,depth}=queue.shift();if(++stats.directories>maxDirectories){stats.truncated=true;break;}let tick=0;
-    try{if(!await acceptDirectory(dir,path))continue;for await(const [name,handle] of dir.entries()){
+  let lastYield=performance.now(),lastProgress=lastYield,visited=0;
+  for(let at=0;at<queue.length;at++){
+    const {dir,path,depth}=queue[at];queue[at]=null;
+    if(stats.directories>=maxDirectories){stats.truncated=true;break;}
+    stats.directories++;
+    try{
+      if(!await acceptDirectory(dir,path))continue;
+      let contents=dir.entries();
+      // Only callers that need catalog ordering buffer a directory. Use the
+      // listing as the catalog index to avoid two failed opens per leaf.
+      if(prepareDirectory){
+        const entries=new Map();
+        for await(const [name,handle] of contents){
+          if(entries.size>=maxFiles+maxDirectories){stats.truncated=true;break;}
+          entries.set(name,handle);
+          if(performance.now()-lastYield>=8){await yieldUI();lastYield=performance.now();}
+        }
+        if(!await prepareDirectory(dir,path,entries))continue;
+        contents=entries;
+      }
+      for await(const [name,handle] of contents){
       if(exclude(name,handle,path,depth))continue;const relative=path+name;
       if(handle.kind==='directory'){if(depth>=maxDepth){stats.truncated=true;continue;}queue.push({dir:handle,path:relative+'/',depth:depth+1});}
       else {if(stats.files>=maxFiles){stats.truncated=true;return;}stats.files++;yield {name,handle,path:relative,dir,prefix:path};}
-      if(++tick%100===0){onProgress({...stats});await yieldUI();}
+      if(++visited%100===0 || performance.now()-lastYield>=8){
+        if(performance.now()-lastProgress>=100){onProgress({...stats});lastProgress=performance.now();}
+        await yieldUI();lastYield=performance.now();
+      }
     }}catch(e){if(!missing(e))throw e;stats.errors++;}
-    onProgress({...stats});await yieldUI();
+    if(performance.now()-lastYield>=8){await yieldUI();lastYield=performance.now();}
+    if(performance.now()-lastProgress>=100){onProgress({...stats});lastProgress=performance.now();}
   }
+  onProgress({...stats});
+}
+
+// The list and detail endpoints can carry different timestamps for the same
+// saved body. A matching digest binds the older observed list time to that
+// specific body. Never promote a failed refresh or an index-only row.
+function withIndexEvidence(entry,saved){
+  if(!saved)return entry;
+  const same=!!saved.content_hash && saved.content_hash===entry.contentHash;
+  const current=same && saved.status==='saved' && epoch(saved.saved_at)>0;
+  const expected=entry.diskBacked && saved.json==='json/'+entry.basename+'.json' &&
+    ['saved','failed'].includes(saved.status) && /^[0-9a-f]{64}$/i.test(saved.content_hash || '')
+      ?saved.content_hash.toLowerCase():null;
+  return {...entry,indexDigest:expected,checkedUpdateTime:same?saved.checked_update_time:null,
+    update_time:current && epoch(saved.update_time)>epoch(entry.bodyUpdateTime ?? entry.update_time)
+      ? saved.update_time : entry.bodyUpdateTime ?? entry.update_time};
 }
 export async function scanTranscriptInventory(root,key,{onProgress=()=>{},maxFiles=50000,maxDepth=12,hashData=async()=>null,scopeUser=null,knownIds=null,cache=new Map(),excludeRoots=[]}={}){
   const m=await marker(root,key),canImport=x=>x.foreign&&scopeUser&&x.identity?.user===scopeUser&&knownIds;
   if(m.foreign&&!canImport(m))throw Object.assign(Error('Backup metadata belongs to another workspace.'),{code:'FOREIGN_BACKUP'});
   const metadata=new Map((m.index?.scope===key || canImport(m)?m.index?.entries || []:[]).filter(e=>validId(e.id)&&(!m.foreign||knownIds.has(e.id))).map(e=>[e.id,e])),byPath=new Map([...metadata.values()].filter(e=>safePath(e.json)).map(e=>[e.json,e])),files=new Map(),entries=new Map(),stats={},contexts=new Map([['',m]]),nextCache=new Map();
-  for(const e of metadata.values())entries.set(e.id,{id:e.id,title:e.title,update_time:e.update_time,create_time:e.create_time,checkedUpdateTime:e.checked_update_time,contentHash:e.content_hash || null,revisionHash:e.revision_hash || null,basename:safePath(e.json)&&e.json.startsWith('json/')?e.json.slice(5,-5):null,indexStatus:e.status || 'pending',attachments:e.attachments || [],attachmentStateRevision:e.attachment_state_revision || 0,attachmentScannedAt:e.attachment_scanned_at || 0,attachmentPending:!!e.attachment_pending,origin:'existing conversation index'});
+  for(const e of metadata.values())entries.set(e.id,{id:e.id,title:e.title,update_time:e.update_time,create_time:e.create_time,checkedUpdateTime:e.checked_update_time,contentHash:e.content_hash || null,revisionHash:e.revision_hash || null,basename:safePath(e.json)&&e.json.startsWith('json/')?e.json.slice(5,-5):null,indexStatus:e.status || 'pending',attachments:e.attachments || [],attachmentStateRevision:e.attachment_state_revision || 0,attachmentScannedAt:e.attachment_scanned_at || 0,attachmentPending:!!e.attachment_pending,attachmentRetryAt:e.attachment_retry_at || 0,
+    savedAt:e.saved_at || null,indexUpdateTime:e.update_time,remote_deleted_at:e.remote_deleted_at,deletion_verified:e.deletion_verified===true,
+    brokenUntil:e.broken_until || 0,lastFailureStatus:e.last_failure_status,lastFailureAt:e.last_failure_at,
+    origin:'existing conversation index'});
   let valid=0,invalid=0,tooLarge=0,rewrites=0,reused=0;const knownKey=knownIds?await hashData([...knownIds].sort())||[...knownIds].sort().join('|'):null;
-  for await(const item of walkLocalFiles(root,{maxFiles,maxDepth,stats,onProgress,acceptDirectory:async(dir,path)=>{if(!path)return true;for(const h of excludeRoots)if(await sameLocalEntry(dir,h))return false;const own=await marker(dir,key),parent=contexts.get(path.slice(0,path.slice(0,-1).lastIndexOf('/')+1))||m,current=own.recognized?own:parent;contexts.set(path,current);return !current.foreign||!!canImport(current);},exclude:(name,h)=>h.kind==='directory'&&['attachments','markdown','attachment-errors','.git','node_modules'].includes(name)})){
+  for await(const item of walkLocalFiles(root,{maxFiles,maxDepth,stats,onProgress,acceptDirectory:async(dir,path)=>{if(!path)return true;for(const h of excludeRoots)if(await sameLocalEntry(dir,h))return false;const own=await marker(dir,key,true),parent=contexts.get(path.slice(0,path.slice(0,-1).lastIndexOf('/')+1))||m,current=own.recognized?own:parent;contexts.set(path,current);return !current.foreign||!!canImport(current);},exclude:(name,h)=>h.kind==='directory'&&['attachments','markdown','attachment-errors','.git','node_modules','.viewer-queue'].includes(name)})){
     if(!/\.json$/i.test(item.name)||['conversation-index.json','portable-state.json','export-report.json','viewer-handoff.json'].includes(item.name))continue;
     const blob=await availableLocalFile(item.handle,stats);if(!blob)continue;if(blob.size>64*1024*1024){tooLarge++;continue;}
     const prior=cache.get(item.path),context=contexts.get(item.prefix)||m;
-    const insert=f=>{if(context.foreign&&!knownIds?.has(f.entry.id))return;const old=files.get(f.entry.id);if(old&&old.score>=f.score)return;const copy={...f,entry:{...f.entry}};files.set(f.entry.id,copy);entries.set(f.entry.id,copy.entry);};
+    const insert=f=>{
+      const id=f.entry.id,saved=metadata.get(id);
+      if(context.foreign&&!knownIds?.has(id) || saved?.deletion_verified && saved.remote_deleted_at)return;
+      const old=files.get(id);
+      // Prefer the indexed, verified copy when two filenames have the
+      // same body timestamp (including recovery beside a modified file).
+      const matched=saved?.content_hash && saved.content_hash===f.entry.contentHash;
+      if(old && (old.score>f.score || old.score===f.score &&
+        (!matched || old.entry.contentHash===saved?.content_hash)))return;
+      // Refresh portable metadata on cache hits. Never carry stale failures,
+      // deleted flags or attachment decisions from a previous index.
+      const {title,bodyUpdateTime,update_time,create_time,contentHash,basename,diskBacked,validated,
+        localRewrite,cacheBacked,localDetected,inventoryStatus,origin}=f.entry;
+      const entry={...entries.get(id),id,title,bodyUpdateTime,update_time,create_time,contentHash,basename,
+        diskBacked,validated,localRewrite,cacheBacked,localDetected,inventoryStatus,origin,
+        revisionHash:saved?.content_hash===contentHash?saved.revision_hash:null};
+      const copy={...f,entry:withIndexEvidence(entry,saved)};
+      files.set(id,copy);entries.set(id,copy.entry);
+    };
     const filterKey=context.foreign?knownKey:null;
     if(prior&&prior.filterKey===filterKey&&prior.size===blob.size&&prior.lastModified===blob.lastModified&&await sameLocalEntry(item.handle,prior.handle)){
-      const records=prior.records.map(r=>{const saved=metadata.get(r.entry.id);return {...r,entry:{...r.entry,checkedUpdateTime:saved?saved.content_hash===r.entry.contentHash?saved.checked_update_time:null:r.entry.checkedUpdateTime}};});for(const r of records)insert({...r,handle:item.handle});nextCache.set(item.path,{...prior,handle:item.handle,records});reused++;continue;
+      for(const r of prior.records)insert({...r,handle:item.handle});
+      nextCache.set(item.path,{...prior,handle:item.handle});reused++;continue;
     }
     let parsed;try{parsed=JSON.parse(await blob.text());}catch{invalid++;continue;}const records=[];
     const bodies=Array.isArray(parsed)?parsed:[parsed];
@@ -92,12 +153,13 @@ export async function scanTranscriptInventory(root,key,{onProgress=()=>{},maxFil
       if(context.foreign&&!knownIds?.has(id))continue;
       const score=epoch(data.update_time)||blob.lastModified;
       const saved=metadata.get(id)||{},canonical=!Array.isArray(parsed)&&item.path.startsWith('json/'),basename=canonical?item.path.slice(5,-5):safeName(data.title || saved.title || 'Recovered chat',65)+'_'+id;
-      const contentHash=await hashData(data),entry={...(entries.get(id)||{}),id,title:data.title || saved.title || 'Recovered local chat',update_time:data.update_time || saved.update_time,create_time:data.create_time || saved.create_time || conversationTime(data) || null,checkedUpdateTime:saved.content_hash===contentHash?saved.checked_update_time:null,contentHash,revisionHash:saved.content_hash===contentHash?saved.revision_hash || null:null,basename,diskBacked:canonical,validated:true,localRewrite:!canonical,cacheBacked:!canonical,localDetected:true,inventoryStatus:canonical?'saved':'pending',origin:canonical?'validated existing backup file':'nested/renamed local transcript'};
+      const contentHash=await hashData(data),entry={id,title:data.title || saved.title || 'Recovered local chat',bodyUpdateTime:data.update_time,update_time:data.update_time || saved.update_time,create_time:data.create_time || saved.create_time || conversationTime(data) || null,checkedUpdateTime:saved.content_hash===contentHash?saved.checked_update_time:null,contentHash,revisionHash:saved.content_hash===contentHash?saved.revision_hash || null:null,basename,diskBacked:canonical,validated:true,localRewrite:!canonical,cacheBacked:!canonical,localDetected:true,inventoryStatus:canonical?'saved':'pending',origin:canonical?'validated existing backup file':'nested/renamed local transcript'};
       const record={basename,entry,score,arrayId:Array.isArray(parsed)?id:null};records.push(record);insert({...record,handle:item.handle});
     }
     nextCache.set(item.path,{handle:item.handle,size:blob.size,lastModified:blob.lastModified,filterKey,records});
   }
   for(const f of files.values()){valid++;if(f.entry.localRewrite)rewrites++;}
+  if(stats.truncated || stats.errors || tooLarge)for(const e of entries.values())if(!files.has(e.id))e.incompleteSearch=true;
   return {files,entries,cache:nextCache,metadata:m,stats:{...stats,valid,invalid,tooLarge,rewrites,reused,indexOnly:entries.size-files.size}};
 }
 export async function readDetectedTranscript(found){
@@ -111,5 +173,21 @@ export function mergeFolderMetadata(job,metadata){
     else if(imported.library){job.library.entries ||= {};for(const [id,f] of Object.entries(imported.library.entries || {}))if(!job.library.entries[id])job.library.entries[id]=structuredClone(f);}
     if(imported.fileLinks){job.fileLinks ||= {schema:'chatgpt-file-links/v1',sources:{}};for(const [id,f] of Object.entries(imported.fileLinks.sources || {}))if(!job.fileLinks.sources[id])job.fileLinks.sources[id]=structuredClone(f);}
   }
+  return job;
+}
+
+// Discovery only examines the bounded header of a large checkpoint. Recover
+// the full queue once, for the selected account, when browser state is absent.
+export async function recoverSelectedJob(root,metadata,scope){
+  const key=scope?.key;
+  if(!key || metadata.foreign || !metadata.match)return null;
+  let state=metadata.state;
+  if(!state && metadata.identity?.key===key && metadata.identity.user===scope.user){
+    state=await readLocalJSON(root,'portable-state.json',128*1024*1024);
+  }
+  const job=state?.job;
+  if(state?.schema!=='english-autopilot-portable-state/v1' || state.scope_key!==key ||
+    job?.scope?.key!==key || job.scope.user!==scope.user || !job.options ||
+    !job.entries || Array.isArray(job.entries) || !Array.isArray(job.sources) || !job.pace)return null;
   return job;
 }

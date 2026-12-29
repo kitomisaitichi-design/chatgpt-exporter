@@ -5,7 +5,7 @@ export const escapeHTML=text=>String(text??'').replace(/[&<>"']/g,c=>({'&':'&amp
 export function libraryFileMap(job){const map=new Map();for(const f of retainedFileRows(job)){const item={id:f.fileId || f.id,name:f.name,status:f.status,attempts:f.attempts || 0,parked:!!f.parked,error:f.error || null,path:f.path || null,expected_path:libraryPath(f),size:f.size,mime:f.mime,sha256:f.sha256,duplicate_of:f.duplicateOf || null,image_excluded:!!f.imageExcluded,source:'chatgpt-library'};for(const id of f.conversationIds || []){if(!map.has(id))map.set(id,[]);map.get(id).push(item);}}return map;}
 export function conversationFiles(job,entry,map=libraryFileMap(job)){
   const library=map.get(entry.id) || [];
-  const seen=new Set();return [...(entry.attachments || []),...library].filter(f=>{const key=`${f.id}:${f.name}:${f.path || ''}`;if(seen.has(key))return false;seen.add(key);return true;});
+  const seen=new Set();return [...(entry.attachments || []),...library].filter(f=>{const key=`${f.id || f.attachmentKey || ''}:${f.name}:${f.path || ''}`;if(seen.has(key))return false;seen.add(key);return true;});
 }
 export function viewerHandoff(job,index,files=libraryIndex(job)){return {schema:'chatgpt-exporter-viewer/v1',version:job.version,conversation_index:'conversation-index.json',library_index:'attachments/library-index.json',manual_downloads:'attachments/manual-downloads.html',viewer:'kitomisaitichi-design/chatgpt-viewer',source_layout:'native conversation JSON, selected-branch Markdown, relative attachment paths',entries:index.entries.map(e=>({id:e.id,json:e.json,markdown:e.markdown,attachments:e.attachments || conversationFiles(job,job.entries[e.id])})),library:files.entries};}
 export function handoffFromIndexes(index,files,scope){

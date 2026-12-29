@@ -1,0 +1,37 @@
+/* Scoped additions inherit the dashboard's eight palettes and density. */
+.backup-audit [hidden]{display:none!important}
+.backup-audit{min-width:0;overflow-wrap:anywhere}
+.audit-body,.audit-cards,.queue-numbers{display:grid;gap:12px}
+.audit-body{margin-top:15px}
+.audit-body p,.audit-cards h3,.audit-body ul{margin:0}
+.audit-body p,.audit-body small,.audit-body li,.queue-numbers span{font-size:13px;line-height:1.55;color:var(--muted)}
+.audit-body label span{display:block;margin-bottom:6px;color:var(--text);font-weight:600}
+.audit-body ul{padding-left:20px;max-height:180px;overflow:auto}
+.audit-body li{margin-bottom:5px;overflow-wrap:anywhere}
+.audit-body ul:empty{display:none}
+.audit-tag{display:inline-block;margin-left:8px;padding:1px 7px;border-radius:6px;background:var(--success-bg);color:var(--success);font-size:11px;font-weight:600}
+.audit-actions,.audit-controls{display:flex;align-items:center;gap:10px;flex-wrap:wrap}
+.audit-controls{align-items:flex-end}
+.audit-controls label{flex:1 1 230px;min-width:0;margin:0}
+.audit-controls select{width:100%;min-width:0;max-width:100%}
+.audit-actions small{flex:1 1 190px}
+.audit-body progress{width:100%;margin:0}
+#audit-result{display:grid;gap:12px}
+.audit-cards{grid-template-columns:repeat(auto-fit,minmax(min(100%,220px),1fr))}
+.audit-cards section,.queue-numbers>div{min-width:0;padding:14px;border:1px solid var(--line);border-radius:12px;background:var(--input)}
+.audit-cards h3{font-size:13px;font-weight:600;color:var(--muted)}
+.audit-cards strong,#queue-details .queue-numbers strong{display:block;margin:5px 0;color:var(--accent);font-size:20px;font-variant-numeric:tabular-nums;line-height:1.25}
+#queue-details .queue-numbers{grid-template-columns:repeat(auto-fit,minmax(min(100%,128px),1fr));margin:14px 0}
+#queue-details .queue-numbers>div{background:var(--panel);padding:10px 12px}
+#queue-details .queue-numbers strong{margin-top:0}
+#queue-details .audit-actions{margin:12px 0}
+#queue-details .audit-actions button{font-size:13px;padding:8px 12px;min-height:36px}
+#queue-details small{display:block;line-height:1.6;overflow-wrap:anywhere;margin-top:6px}
+#queue-verify{color:var(--accent)}
+#queue-details[open] #work-queues{padding-top:10px;border-top:1px solid var(--line)}
+@media (max-width:520px){
+  .audit-controls button{flex:1 1 auto}
+  .audit-actions button{flex:1 1 42%}
+  .audit-actions small{flex-basis:100%}
+  #queue-details .queue-numbers{gap:8px;grid-template-columns:repeat(2,minmax(0,1fr))}
+}

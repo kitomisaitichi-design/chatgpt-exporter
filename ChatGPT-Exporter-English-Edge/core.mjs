@@ -1,6 +1,6 @@
 import {isArchiveName} from './archive-downloads.mjs';
 
-export const VERSION = '2.4.27';
+export const VERSION = '2.4.28';
 // Persisted chat attachments can legitimately lack a native file ID or label.
 export const compareText = (a,b) => String(a ?? '').localeCompare(String(b ?? ''));
 export const ATTACHMENT_MAX_BYTES = 10 * 1024 * 1024;
@@ -195,8 +195,17 @@ export function counts(job) {
 }
 const DOC_EXT=new Set(['txt','md','markdown','doc','docx','xls','xlsx','xlsm','csv','tsv','html','htm','rtf','odt','ods','pdf','json','jsonl','yaml','yml','toml','xml','css','scss','less','py','js','mjs','cjs','ts','tsx','jsx','sql','ipynb','java','c','cc','cpp','h','hpp','cs','go','rs','rb','php','sh','bash','zsh','ps1','bat','cmd','ini','cfg','conf','env','log','tex','r','rmd','swift','kt','kts','dart','vue','svelte']);
 const IMAGE_EXT=new Set(['png','jpg','jpeg','gif','webp','avif','bmp','svg','ico','tif','tiff','heic','heif','jxl']);
-function pointerId(value){if(typeof value!=='string')return null;const m=value.match(/(?:file-service:\/\/|\/files\/download\/)([a-zA-Z0-9_-]{8,200})/);return m?.[1] || (/^[a-zA-Z0-9_-]{8,200}$/.test(value)?value:null);}
-function attachmentFrom(a,nodeId,partIndex){
+// Extract only an entire, well-formed native file pointer. Do not turn a
+// query string or an unrelated URL containing a file name into an ID.
+export function nativePointerId(value){
+  if(typeof value!=='string')return null;
+  return value.match(/^sediment:\/\/(file[-_][a-zA-Z0-9_-]{6,195})$/)?.[1] || null;
+}
+function pointerId(value){if(typeof value!=='string')return null;const pointer=nativePointerId(value);if(pointer)return pointer;const m=value.match(/(?:file-service:\/\/|\/files\/download\/)([a-zA-Z0-9_-]{8,200})/);return m?.[1] || (/^[a-zA-Z0-9_-]{8,200}$/.test(value)?value:null);}
+export function attachmentIdentity(file){
+  return file.id || file.attachmentKey || (file.nodeId?'node:'+file.nodeId+':'+file.name:safeName(file.name || 'unnamed',160));
+}
+function attachmentFrom(a,nodeId,partIndex,section='part'){
   if(!a || typeof a!=='object')return null;
   const name=a.name || a.filename || a.file_name || a.title || `attachment-${partIndex ?? 0}`;
   const ext=String(name).split('.').pop()?.toLowerCase();
@@ -206,7 +215,10 @@ function attachmentFrom(a,nodeId,partIndex){
   const rawId=a.file_id || a.id || a.asset_pointer || a.asset_id || null;
   const id=pointerId(rawId) || pointerId(a.asset_pointer);
   const urls=[a.download_url,a.download_link,a.url,a.href].filter(v=>typeof v==='string');
-  return {key:String(id || a.asset_pointer || urls[0] || `${nodeId}:${name}`),id,library_file_id:a.library_file_id || null,name,mime,size,remoteSha256:/^[a-f0-9]{64}$/i.test(a.sha256 || a.content_sha256 || '')?String(a.sha256 || a.content_sha256).toLowerCase():null,asset_pointer:a.asset_pointer || null,urls,nodeId};
+  // A fallback key is a position in this conversation, never a URL or a
+  // parent document's native ID. Page previews can have identical names.
+  const attachmentKey=id || 'node:'+nodeId+':'+section+':'+(partIndex ?? 0);
+  return {key:attachmentKey,...(!id?{attachmentKey}:{}),id,library_file_id:a.library_file_id || null,name,mime,size,remoteSha256:/^[a-f0-9]{64}$/i.test(a.sha256 || a.content_sha256 || '')?String(a.sha256 || a.content_sha256).toLowerCase():null,asset_pointer:a.asset_pointer || null,urls,nodeId};
 }
 export function attachmentCandidates(a,conversationId){
   const out=[...(a.urls || [])];
@@ -219,10 +231,23 @@ export function attachmentCandidates(a,conversationId){
 }
 export function extractAttachments(data){
   const found=new Map();
+  const add=x=>{
+    if(!x)return;
+    const prev=found.get(x.key);
+    if(!prev){found.set(x.key,x);return;}
+    // The content pointer often omits the upload name and Library ID.
+    // Keep the metadata alongside the route, hash and original listed size.
+    found.set(x.key,{...prev,...x,
+      name:/^attachment-\d+$/.test(x.name)?prev.name:x.name,
+      mime:!x.mime || x.mime==='image/unknown'?prev.mime || x.mime:x.mime,
+      library_file_id:x.library_file_id || prev.library_file_id,
+      size:prev.size ?? x.size,remoteSha256:prev.remoteSha256 || x.remoteSha256,
+      asset_pointer:x.asset_pointer || prev.asset_pointer,urls:[...new Set([...prev.urls,...x.urls])]});
+  };
   for(const [nodeId,node] of Object.entries(data?.mapping || {})){
     const m=node?.message;if(!m)continue;
-    for(const a of m.metadata?.attachments || []){const x=attachmentFrom(a,nodeId);if(x)found.set(x.key,x);}
-    for(const [i,p] of (Array.isArray(m.content?.parts)?m.content.parts:[]).entries())if(p && typeof p==='object' && (p.asset_pointer || p.file_id || p.filename || p.name)){const x=attachmentFrom(p,nodeId,i);if(x)found.set(x.key,x);}
+    for(const [i,a] of (Array.isArray(m.metadata?.attachments)?m.metadata.attachments:[]).entries())add(attachmentFrom(a,nodeId,i,'meta'));
+    for(const [i,p] of (Array.isArray(m.content?.parts)?m.content.parts:[]).entries())if(p && typeof p==='object' && (p.asset_pointer || p.file_id || p.filename || p.name)){add(attachmentFrom(p,nodeId,i));}
   }
   return [...found.values()];
 }

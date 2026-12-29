@@ -1,9 +1,10 @@
 # Complete version history
 
-This lists **every published GitHub release** plus the earlier development builds documented in this repository. Each row links to detailed notes or a code comparison. Archived Viewer numbers and policies describe those versions; historical full-import interoperability was tested with **Viewer 1.1.6**. Latest Viewer **1.1.34** was checked October 13, 2026; its full import was not rerun for this exporter patch. [Latest Viewer download](https://github.com/kitomisaitichi-design/chatgpt-viewer/releases/latest).
+This lists **every published GitHub release** plus earlier documented builds. Viewer version numbers describe historical test fixtures. See the [current Viewer release](https://github.com/kitomisaitichi-design/chatgpt-viewer/releases/latest) and [validation notes](VALIDATION.md) for compatibility and test coverage.
 
 | Version | Changes introduced | Release and detailed history |
 | --- | --- | --- |
+| **2.4.28** | Read-only audits, queue filters, recovery of local transcripts and Library rows, shared retry deadlines and bounded attachment passes. | [Release](https://github.com/kitomisaitichi-design/chatgpt-exporter/releases/tag/ChatGPT2.4.28) · [Full notes](../ChatGPT-Exporter-English-Edge/CHANGELOG-v2.4.28.md) |
 | **2.4.27** | Keep exporting through slow or failed Viewer writes, recover stale metadata from matching indexes and save smaller automatic checkpoints. | [Release](https://github.com/kitomisaitichi-design/chatgpt-exporter/releases/tag/ChatGPT2.4.27) · [Full notes](../ChatGPT-Exporter-English-Edge/CHANGELOG-v2.4.27.md) |
 | **2.4.26** | Recognize archive-specific chat attachments and queue one local attachment pass for earlier exports on first opt-in. | [Release](https://github.com/kitomisaitichi-design/chatgpt-exporter/releases/tag/ChatGPT2.4.26) · [Full notes](../ChatGPT-Exporter-English-Edge/CHANGELOG-v2.4.26.md) |
 | **2.4.25** | Per-account archive toggle for Library files and chat attachments up to 125 MB, with priority during file turns and recovery of eligible size skips. | [Release](https://github.com/kitomisaitichi-design/chatgpt-exporter/releases/tag/ChatGPT2.4.25) · [Full notes](../ChatGPT-Exporter-English-Edge/CHANGELOG-v2.4.25.md) |

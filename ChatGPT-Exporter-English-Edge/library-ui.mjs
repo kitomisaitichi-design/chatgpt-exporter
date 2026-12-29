@@ -11,7 +11,7 @@ export function selectLibraryFiles(files,{search='',filter='all',sort='recent',p
   const size=pageSize==='all'?Math.max(1,Math.min(500,selected.length)):Math.max(1,Number(pageSize)||50),pages=Math.max(1,Math.ceil(selected.length/size)),current=Math.max(0,Math.min(pages-1,page));
   return {files:selected.slice(current*size,(current+1)*size),total:selected.length,page:current,pages,start:selected.length?current*size+1:0,end:Math.min(selected.length,(current+1)*size)};
 }
-const label=f=>f.localWriteSkipped?'Skipped · local save':f.parked?'Parked':f.imageExcluded?'Images off':f.duplicate&&f.status==='saved'?'Shared copy':({saved:'Saved',manual:'Manual',pending:'Queued',deferred:'Waiting',unavailable:'Unavailable','permission-unavailable':'Access denied'}[f.status] || f.status);
+const label=f=>f.status==='viewer-deleted'?'Retired':f.localWriteSkipped?'Skipped · local save':f.parked?'Parked':f.imageExcluded?'Images off':f.duplicate&&f.status==='saved'?'Shared copy':({saved:'Saved',manual:'Manual',pending:'Queued',deferred:'Waiting',unavailable:'Unavailable','permission-unavailable':'Access denied'}[f.status] || f.status);
 export class LibraryPanel {
   constructor(document,{retry,onError}) {
     this.doc=document;this.$=id=>document.getElementById(id);this.page=0;this.key='';this.view='list';this.getView=createLibraryView();this.inputKey='';this.retry=retry;this.onError=onError;
@@ -19,11 +19,28 @@ export class LibraryPanel {
     for(const id of ['library-first','library-prev','library-next','library-last'])this.$(id).addEventListener('click',()=>{this.page=id==='library-first'?0:id==='library-last'?this.pages-1:this.page+(id==='library-next'?1:-1);this.key='';this.render();this.$('library-files').scrollTop=0;});
     for(const view of ['list','grid'])this.$('library-'+view).addEventListener('click',()=>{this.view=view;this.key='';this.render();});
     this.$('library-files').addEventListener('click',e=>{const button=e.target.closest('button[data-retry]');if(button&&!button.disabled)Promise.resolve(this.retry(button.dataset.retry)).catch(this.onError);});
-    for(const button of document.querySelectorAll('[data-library-filter]'))button.addEventListener('click',()=>{this.$('library-filter').value=button.dataset.libraryFilter;this.page=0;this.key='';this.render();});
+    for(const button of document.querySelectorAll('[data-library-filter],[data-queue-filter]')){
+      button.addEventListener('click',()=>{
+        const queue=button.dataset.queueFilter,filter=this.$('library-filter');
+        if(queue)this.$('library-search').value='';
+        filter.value=queue || button.dataset.libraryFilter;
+        this.page=0;this.key='';this.render();this.$('library-files').scrollTop=0;
+        if(queue){filter.focus({preventScroll:true});filter.scrollIntoView({block:'center'});}
+      });
+    }
   }
   node(tag,className,text){const n=this.doc.createElement(tag);if(className)n.className=className;if(text!=null)n.textContent=text;return n;}
-  update(job,controls={}){this.job=job;this.controls=controls;this.render();}
+  update(job,controls={}){
+    // Coalesce passive updates of the large file table only. Buttons, search,
+    // paging, account changes and the final idle render stay immediate.
+    const same=this.job===job && controls.running && this.controls?.running &&
+      this.controls.canEdit===controls.canEdit && this.controls.initializing===controls.initializing;
+    this.job=job;this.controls=controls;
+    if(same && this.model && performance.now()-this.renderedAt<2500)return;
+    this.render();
+  }
   render(){
+    this.renderedAt=performance.now();
     const model=this.getView(this.job),inputKey=JSON.stringify([this.$('library-search').value,this.$('library-filter').value,this.$('library-sort').value,this.$('library-page-size').value,this.page,this.view,this.controls]);
     if(model===this.model&&inputKey===this.inputKey&&this.key)return;this.model=model;this.inputKey=inputKey;
     const s=this.job?.library,{all,analysis,counts,sources,done,unsupported,external}=model;
@@ -48,14 +65,15 @@ export class LibraryPanel {
       if(intel.version){const v=intel.version,badge=this.node('span','file-version',({preferred:'Preferred version',earlier:'Earlier version',identical:'Same content','larger-candidate':'Larger · review',review:'Version · review'}[v.role]));badge.dataset.role=v.role;info.append(badge);}
       const status=this.node('span','file-badge',label(f));status.dataset.status=f.parked?'parked':f.status;
       const actions=this.node('div','file-actions'),link=this.node('a','file-open','Open in ChatGPT ↗');link.href=f.retainedSource&&f.sourceKind==='chat'?'https://chatgpt.com/c/'+encodeURIComponent(f.sourceConversationId || f.conversationIds?.[0] || ''):f.parent?'https://chatgpt.com/library/d/'+encodeURIComponent(f.parent):'https://chatgpt.com/library';link.target='_blank';link.rel='noopener';actions.append(link);
-      if(!['saved','manual','pending'].includes(f.status)||f.parked||f.localWriteSkipped){const retry=this.node('button','file-retry','Retry this file');retry.dataset.retry=f.sourceKey || f.id;retry.disabled=!enabled;actions.append(retry);}
+      if(!f.historical && !f.external && f.status!=='viewer-deleted' && (!['saved','manual','pending'].includes(f.status)||f.parked||f.localWriteSkipped)){const retry=this.node('button','file-retry','Retry this file');retry.dataset.retry=f.sourceKey || f.id;retry.disabled=!enabled;actions.append(retry);}
       row.dataset.fileKey=f.sourceKey || f.id;const details=this.node('details','file-details');details.open=expanded.has(row.dataset.fileKey);const summary=this.node('summary',null,'Details');details.append(summary);
-      const reason=f.parked?`Skipped after ${f.attempts || LIBRARY_FAILURE_LIMIT} failed attempts. Scans and restarts keep it parked until you retry this file.`:f.imageExcluded?'Image downloads are switched off. Enable Download images to resume eligible images.':f.status==='manual'?(f.external?'Connected file · open its provider through ChatGPT.':'Manual download · open the file in ChatGPT in ChatGPT, then import the copy in Viewer.'):f.status==='saved'?'Verified local copy · available in Viewer Files & Library.':f.attempts?`Attempt ${f.attempts}/${LIBRARY_FAILURE_LIMIT} failed; one more failure parks this file.`:'Waiting in the download queue.';
+      const reason=f.status==='viewer-deleted'?'Retired in Viewer. Automatic retries are disabled.':f.parked?`Skipped after ${f.attempts || LIBRARY_FAILURE_LIMIT} failed attempts. Scans and restarts keep it parked until you retry this file.`:f.imageExcluded?'Image downloads are switched off. Enable Download images to resume eligible images.':f.status==='manual'?(f.external?'Connected file · open its provider through ChatGPT.':'Manual download · open the file in ChatGPT, then import the copy in Viewer.'):f.status==='saved'?'Verified local copy · available in Viewer Files & Library.':f.attempts?`Attempt ${f.attempts}/${LIBRARY_FAILURE_LIMIT} failed; one more failure parks this file.`:'Waiting in the download queue.';
       const refs=f.sourceRefs || [],kinds=new Set(refs.map(r=>r.kind));
       info.append(this.node('span','file-meta',kinds.size===2?'Chat + Library · linked file':kinds.has('chat')?'Chat attachment · retained record':'Library file'));
       for(const ref of refs)if(ref.name&&ref.name!==f.name)details.append(this.node('small',null,(ref.kind==='chat'?'Chat attachment name: ':'Library name: ')+ref.name));
       for(const ref of refs)if(ref.presence!=='observed')details.append(this.node('p','file-reason',ref.presence==='previous-version'?'Previous verified version retained.':ref.presence==='chat-unavailable'?'Source chat is currently unavailable. Saved files remain available; Library routes can still be used.':ref.kind==='library'?'Not seen in the last complete Library scan. Saved copies remain available; a chat route may still work.':'Not seen in the latest saved chat body. The file and its Library references remain in the backup.'));
       details.append(this.node('p','file-reason',reason));if(f.error)details.append(this.node('p','file-error',f.error));if(f.path)details.append(this.node('small',null,f.path));
+      if(f.chatReportedSize && f.chatReportedSize!==f.size)details.append(this.node('p','file-reason','Linked to the verified Library original by native ID. Chat reported '+fileSize(f.chatReportedSize)+'.'));
       if(intel.duplicate || f.duplicate)details.append(this.node('p','file-hash','SHA-256 verified · identical content shares a saved copy'+(intel.duplicate?' with '+intel.duplicate.canonicalName:'.')));
       if(f.sha256)details.append(this.node('small','file-hash',f.sha256));
       if(intel.version){const v=intel.version;details.append(this.node('p','file-version-reason',v.reason+(v.preferredName?' · candidate: '+v.preferredName:'')+' Distinct contents are retained.'));

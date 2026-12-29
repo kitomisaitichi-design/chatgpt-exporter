@@ -16,7 +16,7 @@
 
 Automatically export available ChatGPT conversations as **native JSON and readable Markdown**. Back up eligible uploads, generated images and Library files; reuse verified local content; and keep backup queues, revisions and file references together in a folder you choose.
 
-**Latest release — v2.4.27.** Chats and files keep saving if Viewer metadata is slow or temporarily unavailable. A warning in **Backup overview** lets you refresh the Viewer copy without restarting the backup. [Release notes](release-notes/v2.4.27.md)
+**[What’s new in 2.4.28](release-notes/v2.4.28.md)** · Check the files already on disk, see why a queue is waiting and resume without fetching verified copies again.
 
 ## Dashboard preview
 
@@ -42,6 +42,14 @@ No build tools are required. The GitHub source archives also work by selecting t
 
 ## Feature catalog
 
+### Check an existing backup
+
+1. Open **Backup overview → Check local backup**. Use **Quick** during a run or **Full** after Stop. The full check compares the saved data with recorded SHA-256 hashes.
+2. Read the findings or choose **Save audit JSON** for a private list of affected paths. The check never changes your archive.
+3. Open **Queue details and recent progress** to see ready work, retry times and local validation. Jump to **In queue**, **Parked**, **Manual** or **Duplicates**. Use **Rescan local folders** to look for existing copies before retrying a file.
+
+A single file can belong to several chats and the Library. The audit counts references and disk paths separately. [How matching and recovery work](docs/FEATURES.md#check-a-backup-and-understand-the-queue)
+
 ### Make the dashboard yours
 
 Choose **Midnight, Graphite, Ocean, Forest, Plum, Paper, Sand or High Contrast** under Appearance. The full interface follows the selected palette, including file cards, logs, controls and status badges. Choose **Comfortable** or **Compact** spacing; settings survive refresh. Reset appearance restores visual defaults while retaining your account, queue, image settings, folder grants and failure history.
@@ -56,6 +64,8 @@ The sticky section bar jumps to files, activity, appearance and setup. Links ope
 | --- | --- |
 | **Chats and revisions** | Active, archived and project discovery; manual links/IDs; native JSON with available branches; selected-branch Markdown; content fingerprints and revision metadata. |
 | **Resume and recovery** | Durable queues, local cache, portable checkpoints, nested-folder detection and reconciliation of actual saved files. |
+| **Read-only audit** | Quick presence and size checks, full transcript and file verification, cancellation and private JSON findings. |
+| **Queue controls** | Ready and waiting work, validation progress, shared retry limits, next retry and direct Library filters. |
 | **Passive watching** | Observed replies/body changes, bounded recent checks and scheduled full scans while Edge, dashboard and connected ChatGPT tab remain open. |
 | **One file workspace** | Uploaded/generated chat attachments and owned Library files share identity, content and failure memory while retaining independent sources. |
 | **Automatic downloads** | Standard transfers under **10 MB**, plus optional archive transfers up to **125 MB**. Larger, connected-provider and unavailable files appear in manual-download catalogs. |

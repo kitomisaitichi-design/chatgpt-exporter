@@ -1,5 +1,5 @@
 import {localStorageFailure} from './local-io.mjs';
-import {seedFileSources,observeFileSource,finishLibraryPresence,rememberFileResult,retainedFileRows,sharedFileBudget,createFileLookup,fileReferences} from './file-links.mjs';
+import {seedFileSources,observeFileSource,finishLibraryPresence,rememberFileResult,retainedFileRows,sharedFileBudget,createFileLookup,fileReferences,fileSourceRevision} from './file-links.mjs';
 import {beginLibraryScan,recordDiscovery,chooseLibrary,finishWork,schedulerState} from './work-scheduler.mjs';
 import {safeName,validId,epoch,compareText} from './core.mjs';
 import {validHash,analyzeFiles,applyImagePreference} from './file-intelligence.mjs';
@@ -73,18 +73,59 @@ export function queueLibraryScan(job,now=Date.now(),force=false) {
   beginLibraryScan(job,now);s.sources=[{key:'root',parent:null,mode:s.mode || 'nodes',cursor:null,offset:0,done:false,seen:[],seenIds:[],failures:0}];
   s.nextScanAt=now+LIBRARY_INTERVAL;s.scanStartedAt=now;s.state='indexing';return true;
 }
-export function libraryWork(job,now=Date.now()) {
-  seedFileSources(job,now);applyImagePreference(job);
+export function fileCanRun(file){
+  return !file.historical && !file.external && !file.parked && (file.attempts || 0)<LIBRARY_FAILURE_LIMIT &&
+    (file.status==='pending' || file.status==='deferred');
+}
+export function queueFiles(job){
+  return [...Object.values(job.library?.entries || {}),...Object.values(job.fileLinks?.sources || {})
+    .filter(f=>f.sourceKind==='chat' && !f.historical)];
+}
+const bySize=(a,b)=>(a.size??LIBRARY_LIMIT)-(b.size??LIBRARY_LIMIT) || compareText(a.id ?? a.sourceKey ?? a.name,b.id ?? b.sourceKey ?? b.name);
+const firstSeen=(f,now)=>f.firstSeenAt || epoch(f.created) || now;
+
+// A run owns these ordered lists. Status and deadlines are read from live
+// references. Refresh ordering on discovery, repair or preference changes.
+export class LibraryQueue {
+  constructor(job){this.job=job;this.dirty=true;}
+  invalidate(){this.dirty=true;}
+  next(now){
+    const job=this.job,options=job.options;
+    const revision=fileSourceRevision(job),settings=[options.attachments,options.prioritizeArchives,options.downloadImages].join('/');
+    if(this.dirty || revision!==this.revision || settings!==this.settings){
+      if(this.settings!==settings || options.downloadImages===false)applyImagePreference(job);
+      this.revision=revision;this.settings=settings;this.dirty=false;
+      const files=queueFiles(job).filter(f=>fileCanRun(f) && (options.attachments!==false || f.sourceKind!=='chat'));
+      this.oldest=files.slice().sort((a,b)=>firstSeen(a,now)-firstSeen(b,now) || bySize(a,b));
+      this.regular=files.sort(options.prioritizeArchives
+        ? (a,b)=>Number(archivePriority(b,options))-Number(archivePriority(a,options)) || bySize(a,b) : bySize);
+      this.starts={oldest:0,regular:0};
+      this.blocked=new WeakSet();
+    }
+    const order=(schedulerState(job,now).lanes['library-file']?.turns || 0)%4===3?'oldest':'regular';
+    const list=this[order],lookup=createFileLookup(job);
+    while(this.starts[order]<list.length){
+      const head=list[this.starts[order]];
+      if(fileCanRun(head) && !this.blocked.has(head))break;
+      this.starts[order]++;
+    }
+    for(let i=this.starts[order];i<list.length;i++){
+      const f=list[i];
+      if(!fileCanRun(f) || this.blocked.has(f) || (f.retryAt || 0)>now)continue;
+      const budget=sharedFileBudget(job,f,lookup);
+      if(budget.parked){this.blocked.add(f);continue;}
+      if(budget.retryAt>now)continue;
+      return f;
+    }
+    return null;
+  }
+}
+export function libraryWork(job,now=Date.now(),queue=null) {
   if(job?.options?.library===false || job?.options?.mode==='index-only')return null;
+  if(!queue){seedFileSources(job,now);queue=new LibraryQueue(job);}
   const s=libraryState(job,now);
   const source=s.sources.filter(x=>!x.done&&!x.error || x.error&&x.failures<3&&(x.retryAt || 0)<=now).sort((a,b)=>(a.lastPageAt || 0)-(b.lastPageAt || 0))[0];
-  const candidates=[...Object.values(s.entries),...(job.options?.attachments!==false?Object.values(job.fileLinks.sources).filter(x=>x.sourceKind==='chat'&&!x.historical):[])];
-  const file=candidates.filter(x=>!x.external&&!x.parked&&(x.attempts || 0)<LIBRARY_FAILURE_LIMIT&&['pending','deferred'].includes(x.status)&&(x.retryAt || 0)<=now).sort((a,b)=>(a.size??LIBRARY_LIMIT)-(b.size??LIBRARY_LIMIT) || compareText(a.id ?? a.sourceKey ?? a.name,b.id ?? b.sourceKey ?? b.name));
-  const oldestTurn=(schedulerState(job,now).lanes['library-file']?.turns || 0)%4===3;
-  if(oldestTurn)file.sort((a,b)=>(a.firstSeenAt || epoch(a.created) || now)-(b.firstSeenAt || epoch(b.created) || now)||(a.size??LIBRARY_LIMIT)-(b.size??LIBRARY_LIMIT));
-  else if(job.options.prioritizeArchives)file.sort((a,b)=>Number(archivePriority(b,job.options))-Number(archivePriority(a,job.options)));
-  const lookup=createFileLookup(job),next=file.find(x=>!sharedFileBudget(job,x,lookup).parked);
-  return chooseLibrary(job,source,next,now);
+  return chooseLibrary(job,source,queue.next(now),now);
 }
 export function libraryPath(file){return `attachments/library/${safeName(file.id,180)}/${safeName(file.name,160)}`;}
 export function libraryCandidates(file) {
@@ -127,9 +168,10 @@ export function manualFiles(job){return libraryIndex(job).entries.filter(x=>x.st
 export function linkedLibraryFiles(job,id){return libraryIndex(job).entries.filter(x=>x.conversation_ids.includes(id));}
 
 export async function processLibrary(engine,work) {
-  const j=engine.job,s=libraryState(j,engine.now()),now=()=>engine.now();seedFileSources(j,now());
+  const j=engine.job,s=libraryState(j,engine.now()),now=()=>engine.now();
+  if(!engine.fileQueue)seedFileSources(j,now());
   if(work.source){
-    const source=work.source;source.error=null;j.phase='library-index';j.message='Indexing Library files and folders…';await engine.save();
+    const source=work.source;source.error=null;j.phase='library-index';j.message='Indexing Library files and folders…';engine.io.changed?.(j);
     try{
       await engine.paceRequest('discovery');
       const response=await engine.io.libraryList(source,j.scope);
@@ -141,7 +183,8 @@ export async function processLibrary(engine,work) {
       const knownBefore=Object.keys(s.entries).length,page=libraryPage(response.data),ids=page.items.map(x=>normalizeLibraryItem(x,source.parent)?.id || ''),fingerprint=JSON.stringify(ids);
       if(page.items.length&&source.seen.includes(fingerprint))throw Error('Library repeated a page; stopped to avoid a download loop.');
 
-      for(const raw of page.items){const item=normalizeLibraryItem(raw,source.parent);if(!item){source.unsupported=(source.unsupported || 0)+1;continue;}if(!source.seenIds.includes(item.id))source.seenIds.push(item.id);mergeLibraryItem(s,item,now(),j.options);if(!item.directory)observeFileSource(j,s.entries[item.id],'library',null,now());if(item.directory && !item.external && !s.sources.some(x=>x.parent===item.id)){if(s.sources.length>=2000){source.unsupported=(source.unsupported || 0)+1;continue;}s.sources.push({key:item.id,parent:item.id,mode:'nodes',cursor:null,offset:0,done:false,seen:[],seenIds:[],failures:0});}}
+      const seenIds=new Set(source.seenIds);
+      for(const raw of page.items){const item=normalizeLibraryItem(raw,source.parent);if(!item){source.unsupported=(source.unsupported || 0)+1;continue;}if(!seenIds.has(item.id)){seenIds.add(item.id);source.seenIds.push(item.id);}mergeLibraryItem(s,item,now(),j.options);if(!item.directory)observeFileSource(j,s.entries[item.id],'library',null,now());if(item.directory && !item.external && !s.sources.some(x=>x.parent===item.id)){if(s.sources.length>=2000){source.unsupported=(source.unsupported || 0)+1;continue;}s.sources.push({key:item.id,parent:item.id,mode:'nodes',cursor:null,offset:0,done:false,seen:[],seenIds:[],failures:0});}}
       if(page.cursor===source.cursor && page.cursor)throw Error('Library repeated its pagination cursor.');
       if(page.items.length)source.seen.push(fingerprint);
       source.offset+=page.items.length;source.cursor=page.cursor;
@@ -152,8 +195,31 @@ export async function processLibrary(engine,work) {
       if(s.sources.every(x=>x.done&&!x.error)){s.lastScanAt=now();s.state=s.sources.some(x=>x.unsupported)?'incomplete':'indexed';finishLibraryPresence(j,s.sources.flatMap(x=>x.seenIds || []),now(),s.state==='indexed');engine.event(`Library inventory ready: ${Object.keys(s.entries).length} files; ${Object.values(s.entries).filter(x=>x.status==='manual').length} listed for manual download.${s.state==='incomplete'?' Some unsupported entries were skipped; other pages and folders were still scanned.':''}`,'info','library');}
     }catch(e){if(e.name==='Paused'||localStorageFailure(e))throw e;source.failures=(source.failures || 0)+1;source.error=e.message;source.retryAt=now()+Math.min(6*3600000,60000*2**source.failures);s.state='incomplete';if(e.status===429)engine.io.libraryLimit?.(e);if([401,403,409].includes(e.status)){source.failures=3;source.retryAt=0;}engine.event(`Library discovery deferred: ${e.message}. Chat backups can continue.`,'warn','library');}
   }else{
-    const f=work.file,budget=sharedFileBudget(j,f);if(budget.attempts>(f.attempts || 0))f.attempts=budget.attempts;j.phase='library-file';j.message=`Saving file: ${f.name}`;await engine.save();
-    try{const result=await engine.io.libraryDownload(f,async()=>{if(await engine.paceRequest('asset')===false){const deferred=new Error('File turn deferred until the network read check.');deferred.name='YieldAttachments';throw deferred;}});Object.assign(f,result);if(result.localPending){f.status='deferred';f.retryAt=now()+250;f.error=null;}else if(f.status==='saved'){f.localPending=false;f.savedAt=now();f.error=null;f.retryAt=0;f.parked=false;engine.event(`Library ${f.duplicate?'reused identical content':'saved'}: ${f.name} (${f.size} bytes).`,'info','library');}else if(f.status==='manual'){f.retryAt=0;engine.event(`Library manual download: ${f.name}.`,'info','library');}else if(result.httpStatus===429){f.status='deferred';f.retryAt=now()+120000;engine.io.libraryLimit?.({retryAfter:result.retryAfter});engine.event('Library downloads waiting for the server cooldown. Failure counts are unchanged.','warn','library');}else{recordLibraryFailure(f,result,now());engine.event(`Library ${f.parked?'parked':'failed'} ${f.attempts}/${LIBRARY_FAILURE_LIMIT}: ${f.name} — ${f.error}${f.parked?' · skipped until you explicitly retry it':''}.`,'warn','library');}}
+    const f=work.file,budget=sharedFileBudget(j,f);
+    if(budget.attempts>(f.attempts || 0))f.attempts=budget.attempts;
+    j.phase='library-file';j.message='Checking local copies before download…';engine.io.changed?.(j);
+    const local=await engine.io.libraryResolve?.(f);
+    if(local?.status==='saved' || local?.localPending){
+      await engine.holdPoint();
+      if(local.localPending){
+        Object.assign(f,{status:'deferred',localPending:true,retryAt:now()+250,error:null});
+      }else{
+        rememberFileResult(j,f,{...local,savedAt:now()},{now:now()});
+        Object.assign(f,local,{savedAt:now(),localPending:false,error:null,parked:false,retryAt:0});
+        engine.event(`Library linked to an existing copy: ${f.name} (${f.size} bytes).`,'info','library');
+      }
+      finishWork(j,'library-file',{savedFile:!local.localPending,now:now()});
+      j.phase=null;
+      await engine.saveLocalProgress();
+      return;
+    }
+    j.message=`Saving file: ${f.name}`;
+    // Single-step adapters own local lookup and can finish without invoking
+    // the pacing hook. Preserve their preflight checkpoint. With a separate
+    // resolver the pacing hook saves immediately before the actual transfer.
+    if(!engine.io.libraryResolve)await engine.save();
+    else engine.io.changed?.(j);
+    try{const result=local || await engine.io.libraryDownload(f,async()=>{if(await engine.paceRequest('asset')===false){const deferred=new Error('File turn deferred until the network read check.');deferred.name='YieldAttachments';throw deferred;}});Object.assign(f,result);if(result.localPending){f.status='deferred';f.retryAt=now()+250;f.error=null;}else if(f.status==='saved'){f.localPending=false;f.savedAt=now();f.error=null;f.retryAt=0;f.parked=false;engine.event(`Library ${f.duplicate?'reused identical content':'saved'}: ${f.name} (${f.size} bytes).`,'info','library');}else if(f.status==='manual'){f.retryAt=0;engine.event(`Library manual download: ${f.name}.`,'info','library');}else if(result.httpStatus===429){f.status='deferred';f.retryAt=now()+120000;engine.io.libraryLimit?.({retryAfter:result.retryAfter});engine.event('Library downloads waiting for the server cooldown. Failure counts are unchanged.','warn','library');}else{recordLibraryFailure(f,result,now());engine.event(`Library ${f.parked?'parked':'failed'} ${f.attempts}/${LIBRARY_FAILURE_LIMIT}: ${f.name} — ${f.error}${f.parked?' · skipped until you explicitly retry it':''}.`,'warn','library');}}
     catch(e){if(e.name==='Paused'||localStorageFailure(e))throw e;if(e.name==='YieldAttachments'){f.retryAt=now()+60000;}else{recordLibraryFailure(f,{error:e.message,httpStatus:e.status},now());engine.event(`Library ${f.parked?'parked':'failed'} ${f.attempts}/${LIBRARY_FAILURE_LIMIT}: ${f.name} — ${e.message}.`,'warn','library');}}
   }
   if(work.file){rememberFileResult(j,work.file,{...work.file},{now:now()});finishWork(j,'library-file',{savedFile:work.file.status==='saved',now:now()});}else finishWork(j,'library-scan',{now:now()});

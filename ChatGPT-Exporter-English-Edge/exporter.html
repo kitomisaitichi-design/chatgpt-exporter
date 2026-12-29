@@ -1,6 +1,6 @@
 <!doctype html>
 <html lang="en">
-<head><meta charset="utf-8"><meta name="viewport" content="width=device-width,initial-scale=1"><title>ChatGPT Exporter · Backup dashboard</title><link rel="stylesheet" href="style.css"><link rel="stylesheet" href="library.css"><link rel="stylesheet" href="appearance.css"><script src="appearance-bootstrap.js"></script></head>
+<head><meta charset="utf-8"><meta name="viewport" content="width=device-width,initial-scale=1"><title>ChatGPT Exporter · Backup dashboard</title><link rel="stylesheet" href="style.css"><link rel="stylesheet" href="library.css"><link rel="stylesheet" href="appearance.css"><link rel="stylesheet" href="backup-health.css"><script src="appearance-bootstrap.js"></script></head>
 <body>
 <svg class="icon-definitions" aria-hidden="true" xmlns="http://www.w3.org/2000/svg"><symbol id="icon-folder" viewBox="0 0 24 24"><path d="M3 7a2 2 0 0 1 2-2h5l2 3h7a2 2 0 0 1 2 2v8a2 2 0 0 1-2 2H5a2 2 0 0 1-2-2Z"/></symbol><symbol id="icon-check" viewBox="0 0 24 24"><path d="m5 12 4 4L19 6"/></symbol><symbol id="icon-document" viewBox="0 0 24 24"><path d="M14 3H6a2 2 0 0 0-2 2v14a2 2 0 0 0 2 2h12a2 2 0 0 0 2-2V9Z"/><path d="M14 3v6h6M8 13h8M8 17h5"/></symbol><symbol id="icon-refresh" viewBox="0 0 24 24"><path d="M20 7v5h-5M4 17v-5h5M6 7a7 7 0 0 1 12-1l2 6M4 12l2 6a7 7 0 0 0 12-1"/></symbol><symbol id="icon-pulse" viewBox="0 0 24 24"><path d="M3 12h4l3-7 4 14 3-7h4"/></symbol><symbol id="icon-shield" viewBox="0 0 24 24"><path d="m12 3 8 3v6c0 5-8 9-8 9s-8-4-8-9V6Z"/><path d="m8 12 3 3 5-6"/></symbol></svg>
 <div class="shell">
@@ -26,7 +26,46 @@
 <div class="stat"><span class="stat-label"><svg class="icon" aria-hidden="true"><use href="#icon-pulse"/></svg>Request pacing</span><strong id="pace">5 s · T0</strong><small>Adapts to server responses</small></div>
 </div>
 <div class="progress-heading"><span id="progress-label">0 of 0 chats saved</span><span id="progress-percent">—</span></div><progress id="bar" aria-label="Saved conversation progress" max="1" value="0"></progress><div class="timing"><span id="wait">No request pending</span><span id="eta">Time estimate appears after several saves</span></div>
-<div class="work-plan" aria-label="Work priority"><strong id="work-priority">Ready to choose work</strong><p id="work-reason">Ready queues take turns.</p><details><summary>Queue details and recent progress</summary><small id="work-queues"></small><small id="work-health"></small></details></div><details class="runtime-diagnostics" id="runtime-diagnostics" data-appearance-fold="diagnostics"><summary>File health and discovery details</summary><div class="awareness"><div class="awareness-top"><span id="awareness-state" class="badge">Observing</span><p id="awareness-reason">Reads existing ChatGPT activity before starting the next request.</p></div><small id="coverage">Discovery has not started</small></div>
+<div class="work-plan" aria-label="Work priority"><strong id="work-priority">Ready to choose work</strong><p id="work-reason">Ready queues take turns.</p><details id="queue-details">
+<summary>Queue details and recent progress</summary>
+<div class="queue-numbers">
+<div><strong id="queue-chats">0</strong><span>Chats ready</span></div>
+<div><strong id="queue-passes">0</strong><span>Attachment passes</span></div>
+<div><strong id="queue-files">0</strong><span>File references ready</span></div>
+<div><strong id="queue-wait">0</strong><span>Waiting for retry</span></div>
+</div>
+<small id="queue-blocked"></small><small id="queue-next"></small><small id="queue-verify"></small>
+<div class="audit-actions" aria-label="Filter the Library">
+<button type="button" class="quiet" data-queue-filter="pending">In queue</button>
+<button type="button" class="quiet" data-queue-filter="parked">Parked</button>
+<button type="button" class="quiet" data-queue-filter="manual">Manual</button>
+<button type="button" class="quiet" data-queue-filter="duplicates">Duplicates</button>
+</div>
+<small id="work-queues"></small><small id="work-health"></small>
+</details></div>
+<details class="runtime-diagnostics backup-audit" id="backup-audit">
+<summary>Check local backup <span class="audit-tag">Read only</span></summary>
+<div class="audit-body">
+<p>Compare saved indexes with this folder. The check reads local files and leaves both queues untouched.</p>
+<div class="audit-controls">
+<label><span>Check depth</span><select id="audit-depth"><option value="quick">Quick · presence and sizes</option><option value="full">Full · verify SHA-256</option></select></label>
+<button type="button" class="quiet" id="audit-start" disabled>Run check</button>
+<button type="button" class="quiet" id="audit-cancel" hidden>Cancel</button>
+</div>
+<progress id="audit-progress" aria-label="Local backup check" max="1" value="0" hidden></progress>
+<small role="status" id="audit-status">Choose a backup folder to begin.</small>
+<div id="audit-result" hidden>
+<div class="audit-cards">
+<section><h3>Conversations</h3><strong id="audit-chats"></strong><p id="audit-chat-info"></p></section>
+<section><h3>Saved file paths</h3><strong id="audit-files"></strong><p id="audit-file-info"></p></section>
+</div>
+<p id="audit-findings"></p>
+<ul id="audit-issues"></ul>
+<div class="audit-actions"><button type="button" id="audit-export" class="quiet">Save audit JSON</button><small>Includes relative paths for issues. Keep this report private.</small></div>
+</div>
+</div>
+</details>
+<details class="runtime-diagnostics" id="runtime-diagnostics" data-appearance-fold="diagnostics"><summary>File health and discovery details</summary><div class="awareness"><div class="awareness-top"><span id="awareness-state" class="badge">Observing</span><p id="awareness-reason">Reads existing ChatGPT activity before starting the next request.</p></div><small id="coverage">Discovery has not started</small></div>
 <div class="attachment-summary"><span class="mini-label">FILE HEALTH</span><p id="attachment-status" aria-live="polite">Attachment backup has not started.</p><div class="actions"><button id="repair-attachments" class="quiet">Repair attachment backup</button><button id="retry" class="quiet">Retry unresolved items</button></div></div>
 </details>
 </section>

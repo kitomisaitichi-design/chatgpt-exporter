@@ -3,7 +3,7 @@
 # ChatGPT Exporter
 ### Your conversations. Your files. Kept close.
 
-**English Autopilot for Microsoft Edge · v2.4.27**
+**English Autopilot for Microsoft Edge · v2.4.28**
 
 If Viewer metadata falls behind, chats and files keep saving. Use **Refresh Viewer metadata** in **Backup overview** to rebuild the Viewer copy from the saved indexes. A failed transcript or checkpoint write still pauses the run so you can fix it and resume.
 
@@ -24,6 +24,14 @@ Version 2.4.23 restores account-specific backup folders when reconnecting after 
 ![Backup dashboard demonstration with fictional sample data](https://raw.githubusercontent.com/kitomisaitichi-design/chatgpt-exporter/main/docs/media/backup.gif)
 
 *Actual extension UI, fictional sample data, edited playback. [High-resolution dashboard](https://raw.githubusercontent.com/kitomisaitichi-design/chatgpt-exporter/main/docs/media/dashboard.png) · [Demo details](https://github.com/kitomisaitichi-design/chatgpt-exporter/blob/main/docs/DEMO.md).*
+
+## Check a backup or a stalled queue
+
+- In **Backup overview**, open **Queue details and recent progress**. See which chats and files are ready, which share a retry limit, how many paths have been checked and when work can resume. The filter buttons jump to matching Library rows.
+- Open **Check local backup**. Choose **Quick** during a run or **Full** after stopping. Click **Run check**. Cancel at any time. **Save audit JSON** exports relative issue paths that can reveal private filenames.
+- A full check verifies recorded hashes for indexed files and parses saved transcript JSON. Missing hashes, failed updates, absent paths and retired items have different meanings. Several references can point to one verified file. Neither check downloads, repairs or deletes anything.
+- **Rescan local folders** can link or copy verified files from folders you granted. It also checks your existing backup and browser cache. If an indexed transcript has a conflicting hash, inspect it before retrying. Recovery saves a separate copy and leaves the changed file in place.
+- An embedded page without a download route appears as **Manual**. A failed transfer uses the same two-attempt allowance across matching chat and Library entries. Retry only after access or the available source has changed.
 
 ## What it does
 

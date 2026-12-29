@@ -10,7 +10,7 @@ export class LocalIndexSession {
     const generation=this.generation,old=this.index;const task=(async()=>{
       const prior=old || await this.load(scope),checkpoint=async()=>{if(generation!==this.generation)throw Object.assign(Error('Local folder selection changed.'),{name:'Paused'});await options.checkpoint?.();};
       const index=await this.scan(roots,scope,{...options,priorIndex:prior,checkpoint});await checkpoint();index.onDirty=c=>{if(generation===this.generation)this.changed(c);};this.index=index;
-      for(const c of index.records.values())this.changed(c);for(const [key,c] of prior?.records || [])if(!index.records.has(key))this.changed({...c,key,deleted:true});
+      for(const c of index.records.values())if(!c.unchanged)this.changed(c);for(const [key,c] of prior?.records || [])if(!index.records.has(key))this.changed({...c,key,deleted:true});
       await this.flush();await checkpoint();return index;
     })();this.building=task;try{return await task;}finally{if(this.building===task)this.building=null;}
   }

@@ -32,7 +32,7 @@ export function pickWork(job,available,{urgent=false,local=false,now=Date.now()}
   if(available.chat&&urgent&&s.urgentBurst<2)return {lane:'chat',work:available.chat,reason:'Saving a newly changed chat; two urgent turns at most before other ready work.'};
   if(available.chat&&local&&(s.localBurst || 0)<4)return {lane:'chat',work:available.chat,reason:'Writing an already captured chat locally; no network request needed.'};
   if(job.options.mode==='index-first'&&available['chat-scan']&&(s.chatPages || 0)<2&&now-s.startedAt<30000)return {lane:'chat-scan',work:available['chat-scan'],reason:'Brief chat-index warm-up; file queues remain eligible afterwards.'};
-  for(let i=0;i<CYCLE.length;i++){const at=(s.cursor+i)%CYCLE.length,lane=CYCLE[at];if(available[lane]){s.cursor=(at+1)%CYCLE.length;return {lane,work:available[lane],reason:lane==='library'?libraryPolicy(job,now).reason:lane==='attachment'?'One bounded chat-attachment batch, then another ready queue.':lane==='verify'?'Checking one local copy between productive turns.':'Fair queue turn; other ready queues retain their place.'};}}
+  for(let i=0;i<CYCLE.length;i++){const at=(s.cursor+i)%CYCLE.length,lane=CYCLE[at];if(available[lane]){s.cursor=(at+1)%CYCLE.length;return {lane,work:available[lane],reason:lane==='library'?libraryPolicy(job,now).reason:lane==='attachment'?'One bounded chat-attachment batch, then another ready queue.':lane==='verify'?'Checking a short batch of local paths between transfers.':'Fair queue turn; other ready queues retain their place.'};}}
   return null;
 }
 export function beginWork(job,decision,now=Date.now()){

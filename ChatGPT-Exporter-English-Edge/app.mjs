@@ -1,20 +1,23 @@
 import {setupUpdates} from './update-ui.mjs';
 import {setupAppearance} from './appearance.mjs';
-import {localStorageFailure,localStorageError} from './local-io.mjs';
-import {seedFileSources,observeChatFiles,sharedFileCandidates,sharedFileBudget,rememberFileResult,retryLinkedFile,fileReferences} from './file-links.mjs';
-import {ContentStore,validHash,isImage,applyImagePreference,contentHash,rememberVerifiedBlob} from './file-intelligence.mjs';
+import {attachmentBatch} from './attachment-batch.mjs';
+import {localStorageError} from './local-io.mjs';
+import {seedFileSources,restorePointerIds,observeChatFiles,sharedFileCandidates,rememberFileResult,retryLinkedFile,retryLinkedFiles,fileReferences,relatedFiles,replaceAttachmentReferences} from './file-links.mjs';
+import {SavedCatalog,resolveLibraryFile,findExistingFile,validateSavedCopy} from './local-reuse.mjs';
+import {ContentStore,safeContentPath,validHash,isImage,applyImagePreference,contentHash,rememberVerifiedBlob} from './file-intelligence.mjs';
 import {LocalIndexSession} from './local-index.mjs';
 import {LibraryPanel} from './library-ui.mjs';
-import {libraryState,queueLibraryScan,libraryIndex,libraryPath,libraryCandidates,manualFiles,retryLibraryFile,recoverLocalFileFailures,verifyLibraryTransferSize,LIBRARY_FAILURE_LIMIT} from './library.mjs';
-import {ARCHIVE_FILE_LIMIT,archivePriority,downloadLimit,isArchiveName,refreshArchiveEligibility} from './archive-downloads.mjs';
+import {BackupHealth} from './backup-health.mjs';
+import {libraryState,queueLibraryScan,libraryIndex,libraryCandidates,manualFiles,retryLibraryFile,recoverLocalFileFailures,verifyLibraryTransferSize,LIBRARY_FAILURE_LIMIT} from './library.mjs';
+import {ARCHIVE_FILE_LIMIT,downloadLimit,refreshArchiveEligibility} from './archive-downloads.mjs';
 import {CatalogWriter} from './catalog-writer.mjs';
 import {LogPanel,appendEvent} from './logs.mjs';
 import {conversationFiles,libraryFileMap,catalogHTML} from './interop.mjs';
 import {ViewerHandoffWriter} from './viewer-handoff.mjs';
 import * as db from './storage.mjs';
-import {VERSION,newJob,mergeEntry,counts,validId,markdown,conversationValid,extractAttachments,ATTACHMENT_MAX_BYTES,conversationTime,epoch,limited,WEEKLY_BROKEN_MS,attachmentError,safeName,attachmentCandidates} from './core.mjs';
+import {VERSION,newJob,mergeEntry,counts,validId,markdown,conversationValid,extractAttachments,conversationTime,epoch,limited,WEEKLY_BROKEN_MS,attachmentError,attachmentCandidates} from './core.mjs';
 import {recordLimit} from './awareness.mjs';
-import {Engine,Paused,YieldAttachments} from './engine.mjs';
+import {Engine,Paused} from './engine.mjs';
 import {hasReadyWork,hasObservedWork,enterWatching,ensureWatchSchedule,watchCheckDue,queueFullScanIfDue} from './watch.mjs';
 import {repairAttachmentEntry,ATTACHMENT_STATE_REVISION} from './attachment-state.mjs';
 import {renderDashboard} from './ui.mjs';
@@ -22,7 +25,7 @@ import {workPresentation} from './work-scheduler.mjs';
 import {createRenderScheduler} from './ui-scheduler.mjs';
 import {createDashboardStats} from './dashboard-state.mjs';
 import {setUserYield,userYieldStatus} from './live-settings.mjs';
-import {resolveBackupFolder,scanTranscriptInventory,readDetectedTranscript,mergeFolderMetadata} from './local-detection.mjs';
+import {resolveBackupFolder,scanTranscriptInventory,readDetectedTranscript,mergeFolderMetadata,recoverSelectedJob} from './local-detection.mjs';
 import {restoreAccountFolder,rememberBackupFolders,reconnectRememberedFolderAccess} from './account-folders.mjs';
 import {conversationRevisionText} from './conversation-revision.mjs';
 import {iterateLocalCopyCandidates,verifyLocalCopy} from './local-files.mjs';
@@ -32,7 +35,7 @@ function update(){renderer.request();}
 let job=null,scope=null,folder=null,root=null,attachmentLibrary=null,localAttachmentIndex=null,engine=null,running=false,tabId=null,connected=false,canEdit=true,notice='';
 let sensed={at:0,key:null,snapshots:[]},diskFiles=null,diskIndexEntries=null,passiveBusy=false,initializing=true;
 let installBusy=false;
-let connecting=false,starting=false,logPanel=null,libraryPanel=null,detecting=false,locations=[],backupInput=null,rootDetection=null,localSummary="Choose a folder to detect existing chats and file copies.";
+let connecting=false,starting=false,logPanel=null,libraryPanel=null,backupHealth=null,detecting=false,locations=[],backupInput=null,rootDetection=null,localSummary="Choose a folder to detect existing chats and file copies.";
 let detectionDepth=0;
 function beginDetection(){detectionDepth++;detecting=true;update();}
 function endDetection(){detectionDepth=Math.max(0,detectionDepth-1);detecting=detectionDepth>0;update();}
@@ -58,7 +61,7 @@ function paint() {
   const watching=!!(connected && job?.schedule?.enabled && !job.schedule.suspended && job.status==='watching');
   const next=job?.schedule?.enabled && job.schedule.nextScanAt?Math.max(0,job.schedule.nextScanAt-Date.now()):0;$('passive-status').textContent=job?.schedule?.enabled ? `${job.schedule.suspended?'Passive watch stopped · press Start to resume':!connected?'Connect to resume passive watch':watching?'Passive watch active':'Passive watcher enabled'} · rescan ${next?`in ${Math.max(1,Math.ceil(next/60000))} min`:'due now'} · loaded chats checked every minute` : 'Passive rescan off';
   const held=!!(running && engine?.held);$('hold').disabled=!running;$('hold').textContent=held?'Resume in place':'Hold in place';$('pause').disabled=(!running&&!watching) || !canEdit;$('pause').textContent=watching?'Stop passive watch':'Stop run';$('start').disabled=running || watching || !canEdit;$('start').textContent=watching?'Passive watch active':'Start / resume automatic export';
-  for (const id of ['connect','folder','attachment-library','repair-attachments','retry','scan','add','archived','projects','assist','verify','attachments','passive','passive-hours','recent-check-minutes','smart-watch','library-enabled','library-scan','library-retry','library-deduplicate','download-images','work-mode','export-state','import-state']) $(id).disabled=running || !canEdit || initializing;
+  for (const id of ['connect','folder','attachment-library','repair-attachments','retry','scan','add','archived','projects','assist','verify','attachments','passive','passive-hours','recent-check-minutes','smart-watch','library-enabled','library-scan','library-retry','library-deduplicate','download-images','work-mode','export-state','import-state']) $(id).disabled=running || detecting || !canEdit || initializing;
   $('yield-user').disabled=!canEdit || initializing;
   $('yield-status').textContent=userYieldStatus(job || {options:{yieldUser:$('yield-user').checked}});
   $('prioritize-archives').disabled=running || starting || detecting || connecting || !scope || !canEdit || initializing;
@@ -67,6 +70,8 @@ function paint() {
   const observedAgo=schedule.lastTelemetryAt?Math.floor((Date.now()-schedule.lastTelemetryAt)/1000):null;
   const waiting=Math.max(job?.pace.until || 0,schedule.checkWaitUntil || 0)>Date.now();
   $('watch-details').textContent=job?.schedule?.enabled?`Last tab observation: ${observedAgo===null?'not yet':observedAgo+' s ago'} · ${schedule.observedTabs || 0} tabs · last server check: ${stamp(schedule.lastCheckAt)} · recent check ${recent?'in '+Math.ceil(recent/60000)+' min':'due'}${waiting?' (waiting for the network window)':''}${schedule.checkError?' · '+schedule.checkError:''}. Keep the dashboard and connected ChatGPT tab open; browser alarms wake checks when the dashboard is in the background.`:'Passive watcher is off.';
+  backupHealth?.update({folder,scope:scope?.key,job,verification:engine?.job===job?engine.verification:null,
+    active:running || starting || detecting || connecting || initializing || installBusy,held});
   logPanel?.update(job?.events || []);renderLibrary();$('connection').textContent=connected ? 'Connected':'Not connected';$('account').textContent=scope ? `User ${scope.user} · workspace ${scope.account || 'default session'}` : 'One workspace per backup.';$('folder-name').textContent=rootDetection?.path || (folder?folder.name:'No folder selected');$('attachment-library-name').textContent=attachmentLibrary ? `${attachmentLibrary.name} · ${locations.length} remembered locations · names + native IDs + verified hashes`:'No local file library selected';
   renderDashboard(document,{job,scope,connected,connecting,initializing,folder,running:running||starting,notice,saved:c.saved,total:c.total,failed:c.failed+c.discovery-(job?.sources?.filter(s=>!s.done && !s.error).length || 0)});
   if(starting)for(const id of ['start','connect','folder','attachment-library','local-rescan','add','scan','library-scan','library-retry','library-deduplicate'])$(id).disabled=true;
@@ -115,7 +120,7 @@ async function readyBridge() {
 async function ensureTab() {if (tabId) {try {const tab=await chrome.tabs.get(tabId);if (tab.url?.startsWith('https://chatgpt.com/')) return;} catch {}}const tab=await chrome.tabs.create({url:'https://chatgpt.com/',active:false});tabId=tab.id;await chrome.storage.session.set({exporterTabId:tabId});}
 function applyJobOptionsToUI(){ $('prioritize-archives').checked=job?.options?.prioritizeArchives===true;if(!job)return;for (const id of ['archived','projects','assist','verify','attachments','passive']) $(id).checked=job.options[id]!==false;$('yield-user').checked=job.options.yieldUser!==false;$('library-enabled').checked=job.options.library!==false;$('download-images').checked=job.options.downloadImages!==false;$('smart-watch').checked=job.options.smartWatch!==false;$('work-mode').value=job.options.mode || 'index-first';$('passive-hours').value=String(job.options.passiveHours || Math.round((job.schedule?.intervalMs || 10800000)/3600000) || 3);$('recent-check-minutes').value=String(Math.round((job.schedule?.recentIntervalMs || 300000)/60000));}
 function migrateLoadedJob(j){
-  if(!j)return false;const linksNew=!j.fileLinks;seedFileSources(j);let changed=linksNew;const now=Date.now();if(j.options.library==null){j.options.library=true;changed=true;}if(j.options.smartWatch==null){j.options.smartWatch=true;changed=true;}libraryState(j,now);
+  if(!j)return false;const linksNew=!j.fileLinks,pointers=restorePointerIds(j);seedFileSources(j);let changed=linksNew || pointers>0;const now=Date.now();if(j.options.library==null){j.options.library=true;changed=true;}if(j.options.smartWatch==null){j.options.smartWatch=true;changed=true;}libraryState(j,now);
   if(j.version==='2.3.0'){
     const regimes=j.pace?.regimes || [],last=[...regimes].reverse().find(r=>['step-up','limit-same-episode'].includes(r.event));
     const explicit=last?.retryAfter>0 ? last.at+last.retryAfter : 0;
@@ -217,9 +222,22 @@ async function folderReady(request=false) {
 }
 async function detectLocalState({applyOptions=true}={}){
   if(!scope||!folder)return;beginDetection();notice='';try{
-    await folderReady(false);const hadJob=!!job,portable=rootDetection.metadata.state?.job;job ||= portable?.scope?.key===scope.key?structuredClone(portable):newJob(scope,{});job.scope=scope;mergeFolderMetadata(job,rootDetection.metadata);migrateLoadedJob(job);
+    await folderReady(false);
+    // Keep the last written catalog available through the first report,
+    // including recovery without a browser job or portable state.
+    savedCatalog ||= await SavedCatalog.read(root,scope.key);
+    const hadJob=!!job;
+    if(!job){
+      const recovered=await recoverSelectedJob(root,rootDetection.metadata,scope);
+      job=recovered || newJob(scope,{});
+      if(recovered)rootDetection.metadata.state=null;
+    }else mergeFolderMetadata(job,rootDetection.metadata);
+    job.scope=scope;
+    const restored=savedCatalog.recoverLibrary(job);
+    migrateLoadedJob(job);
+    if(restored)appendEvent(job,`Recovered ${restored} Library records from the matching local catalog. Saved paths require verification.`,Date.now(),'info','library');
     if(!hadJob){job.status='ready';for(const e of Object.values(job.entries))if(e.status==='saved'){e.localPreviouslySaved=true;e.status='pending';}}
-    const inventory=await diskInventory(),cached=await db.cacheInventory(scope.key);await new Engine(job,{save:j=>db.put('jobs',scope.key,j),changed:update}).reconcileInventory([...cached,...inventory]);
+    const inventory=await diskInventory(),cached=await db.cacheInventory(scope.key,cacheProgress);await new Engine(job,{save:j=>db.put('jobs',scope.key,j),changed:update}).reconcileInventory([...cached,...inventory]);
     localSummary='Detected '+diskFiles.size+' local chat bodies · '+inventory.filter(e=>!diskFiles.has(e.id)).length+' index-only links · '+inventory.filter(e=>e.localRewrite).length+' local rewrites queued · '+cached.filter(e=>!diskFiles.has(e.id)).length+' browser-cache bodies · '+locations.length+' remembered locations'+(diskScanStats.tooLarge?' · '+diskScanStats.tooLarge+' JSON files exceed the 64 MB scan limit':'')+(diskScanStats.truncated?' · scan limit reached':'')+(diskScanStats.reused?' · '+diskScanStats.reused+' unchanged transcripts reused from scan index':'')+(diskScanStats.foreignSkipped?' · '+diskScanStats.foreignSkipped+' foreign source folders skipped':'');
     if(inventory.some(e=>!diskFiles.has(e.id)))localSummary+=' · Index-only links are not saved transcripts. To find older exports outside these folders, select their parent in Reuse files you already have, then Rescan.';
     job.localDetection={at:Date.now(),...diskScanStats,summary:localSummary};job.message=localSummary;appendEvent(job,localSummary,Date.now(),'info','system');await db.put('jobs',scope.key,job);if(applyOptions)applyJobOptionsToUI();
@@ -230,7 +248,7 @@ async function write(path,content,destination=root,current=null) {
   let stream,timedOut=false,timer,stage='directory';
   const task=(async()=>{if(!destination)await folderReady();let directory=destination || root;const parts=path.split('/');for(const part of parts.slice(0,-1))directory=await directory.getDirectoryHandle(part,{create:true});stage='file';const handle=await directory.getFileHandle(parts.at(-1),{create:true});stream=await handle.createWritable();if(timedOut){void stream.abort().catch(()=>{});return;}await stream.write(content);
     if(timedOut || (current && !current())){await stream.abort().catch(()=>{});return false;}
-    await stream.close();
+    await stream.close();return handle;
   })();
   try{return await Promise.race([task,new Promise((_,reject)=>{timer=setTimeout(()=>{timedOut=true;void stream?.abort().catch(()=>{});const e=new Error(`File write timed out after 90 seconds: ${path}`);e.name='FileTimeoutError';reject(e);},90000);})]);}catch(e){timedOut=true;void stream?.abort().catch(()=>{});throw Object.assign(localStorageError(e,'backup write',path),{stage});}finally{clearTimeout(timer);}
 }
@@ -240,10 +258,22 @@ function reportData(j) {
 function indexData(j) { const fileMap=libraryFileMap(j);
   return {schema:'chatgpt-conversation-index/v1',library_index:'attachments/library-index.json',viewer_handoff:'viewer-handoff.json',version:VERSION,generated_at:new Date().toISOString(),scope:j.scope.key,total:Object.keys(j.entries).length,order:'calendar create time (earliest known conversation/message time)',entries:Object.values(j.entries).sort((a,b)=>(epoch(a.create_time)||epoch(a.update_time)||Infinity)-(epoch(b.create_time)||epoch(b.update_time)||Infinity)).map(e=>({id:e.id,url:`https://chatgpt.com/c/${e.id}`,title:e.title,status:e.status,create_time:e.create_time || null,update_time:e.update_time,checked_update_time:e.checkedUpdateTime || null,chat_kind:e.chatKind || (e.projectId?'project-chat':'unknown'),chat_kind_evidence:e.chatKindEvidence || null,project:e.project || null,found_via:e.foundVia || [],saved_at:e.savedAt || null,content_hash:e.contentHash || null,revision_hash:e.revisionHash || null,previous_content_hash:e.previousContentHash || null,revision_count:e.revisionCount || 0,changed_at:e.changedAt || null,json:e.basename?`json/${e.basename}.json`:null,markdown:e.basename?`markdown/${e.basename}.md`:null,attachments:conversationFiles(j,e,fileMap),attachment_state_revision:e.attachmentStateRevision || 0,attachment_scanned_at:e.attachmentScannedAt || null,attachment_pending:!!e.attachmentPending,attachment_retry_at:e.attachmentRetryAt || 0,error:e.error || null,last_failure_at:e.lastFailureAt || null,last_failure_status:e.lastFailureStatus || null,broken_until:e.brokenUntil || 0}))};
 }
-let diskScanStats={},diskKnownCount=-1;
+function cacheProgress(done,total){
+  localSummary='Indexing browser cache · '+done.toLocaleString()+' of '+total.toLocaleString()+' chat summaries';
+  update();
+}
+let diskScanStats={},diskKnownIds=new Set();
+function transcriptWritten(entry,handle){
+  if(!diskFiles || !diskIndexEntries || !handle)return;
+  const {id,title,basename,contentHash,update_time,checkedUpdateTime,savedAt,revisionHash}=entry;
+  const copy={id,title,basename,contentHash,update_time,checkedUpdateTime,savedAt,revisionHash,
+    validated:true,diskBacked:true,indexStatus:'saved',localDetected:true};
+  diskFiles.set(id,{entry:copy,basename,handle,score:epoch(update_time)});
+  diskIndexEntries.set(id,copy);
+}
 async function diskInventory() {
-  const knownCount=Object.keys(job?.entries || {}).length;
-  if(diskFiles&&diskIndexEntries&&diskKnownCount===knownCount)return [...diskIndexEntries.values()];diskFiles=new Map();diskIndexEntries=new Map();if(!root)return [];
+  const knownIds=Object.keys(job?.entries || {});
+  if(diskFiles&&diskIndexEntries&&knownIds.length===diskKnownIds.size&&knownIds.every(id=>diskKnownIds.has(id)))return [...diskIndexEntries.values()];diskFiles=new Map();diskIndexEntries=new Map();if(!root)return [];
   const sources=[root],extra=[backupInput,attachmentLibrary,...locations.map(x=>x.handle)];
   for(const h of extra)if(h&&await h.queryPermission({mode:'read'})==='granted'&&!(await Promise.all(sources.map(x=>x.isSameEntry(h)))).some(Boolean))sources.push(h);
   diskScanStats={files:0,valid:0,invalid:0,tooLarge:0,truncated:false,errors:0,reused:0};const oldSearch=await db.get('meta',`transcriptSearchIndex:${scope.key}`)||[],search=[],scanned=[];
@@ -256,9 +286,9 @@ async function diskInventory() {
     for(const [id,e] of scan.entries)if(!diskIndexEntries.has(id))diskIndexEntries.set(id,e);
     for(const [id,f] of scan.files){const previous=diskFiles.get(id);if(previous&&previous.score>=f.score)continue;if(source!==root)Object.assign(f.entry,{diskBacked:false,cacheBacked:true,localRewrite:true});diskFiles.set(id,f);diskIndexEntries.set(id,f.entry);}
   }
-  await db.put('meta',`transcriptSearchIndex:${scope.key}`,search);diskKnownCount=knownCount;diskScanStats.valid=diskFiles.size;return [...diskIndexEntries.values()];
+  await db.put('meta',`transcriptSearchIndex:${scope.key}`,search);diskKnownIds=new Set(knownIds);diskScanStats.valid=diskFiles.size;return [...diskIndexEntries.values()];
 }
-async function diskRead(id) {await diskInventory();const found=diskFiles.get(id);if(!found)return null;try{const result=await readDetectedTranscript(found);return result?{...result,hash:await hashData(result.data),passive:false}:null;}catch(e){if(['NotFoundError','TypeMismatchError'].includes(e.name)||e instanceof SyntaxError)return null;throw e;}}
+async function diskRead(id) {if(!diskFiles || !diskKnownIds.has(id)&&!diskFiles.has(id))await diskInventory();const found=diskFiles.get(id);if(!found)return null;try{const result=await readDetectedTranscript(found);return result?{...result,hash:await hashData(result.data),passive:false}:null;}catch(e){if(['NotFoundError','TypeMismatchError'].includes(e.name)||e instanceof SyntaxError)return null;throw e;}}
 
 const handoff=new ViewerHandoffWriter({
   write,
@@ -285,8 +315,18 @@ async function index(j,{catalogReady=false}={}) {
 }
 const catalogWriter=new CatalogWriter(write);
 async function libraryReport(j){await catalogWriter.report(j,root,!running || ['complete','incomplete','indexed','paused','watching'].includes(j.status));}
-let lastEngineReportAt=0,engineReportRoot=null;
-async function engineReport(j){if(root!==engineReportRoot){engineReportRoot=root;lastEngineReportAt=0;}if(j.status==='running'&&Date.now()-lastEngineReportAt<15000)return;await report(j);lastEngineReportAt=Date.now();}
+let engineReportRoot=null,nextReportAt=0;
+// Archive-sized reports include all three chat snapshots and the Library.
+// Keep the database current. Bound the frequency of rewriting large catalogs.
+async function engineReport(j){
+  if(root!==engineReportRoot){engineReportRoot=root;nextReportAt=0;}
+  if(j.status==='running' && Date.now()<nextReportAt)return;
+  const started=Date.now();
+  await report(j);
+  const elapsed=Date.now()-started;
+  const interval=Math.max(15000,Math.min(120000,elapsed*15));
+  nextReportAt=Date.now()+interval;
+}
 async function report(j) {
   await libraryReport(j);
   await write('export-report.json',JSON.stringify(reportData(j),null,2));
@@ -303,92 +343,97 @@ const localFiles=new LocalIndexSession({load:async key=>{const records=await db.
 let maintenanceDirty=0,lastMaintenanceSave=0;const localWaiters=new Map();
 async function flushMaintenance(){if(maintenanceDirty&&job&&scope){await db.put('jobs',scope.key,job);maintenanceDirty=0;lastMaintenanceSave=Date.now();}}
 async function localCheckpoint(){if(running)await engine?.holdPoint?.();}
-async function resetLocalIndex(){await flushMaintenance();await localFiles.reset();localWaiters.clear();localAttachmentIndex=null;contentStore.reset();}
+let savedCatalog=null;
+async function resetLocalIndex(){savedCatalog=null;await flushMaintenance();await localFiles.reset();localWaiters.clear();localAttachmentIndex=null;contentStore.reset();}
 async function buildLocalAttachmentIndex(rescan=false){
+  const archives=job?.options?.prioritizeArchives===true;
+  if(localAttachmentIndex && localAttachmentIndex.archives!==archives)rescan=true;
   if(localAttachmentIndex&&!rescan)return localAttachmentIndex;const sources=[];
   if(root)sources.push({handle:root,source:'backup'});if(await attachmentLibraryReady(false))sources.push({handle:attachmentLibrary,source:'library'});
   for(const [i,x] of locations.entries())if(await x.handle.queryPermission({mode:'read'})==='granted')sources.push({handle:x.handle,source:'remembered:'+i+':'+x.name});
-  localAttachmentIndex=await localFiles.build(sources,scope.key,{rescan,checkpoint:localCheckpoint,onProgress:s=>{localSummary='Indexing local files · '+s.scanned+' checked · '+s.eligible+' under 10 MB · '+s.large+' manual-size files';update();}});
+  localAttachmentIndex=await localFiles.build(sources,scope.key,{rescan,archives,checkpoint:localCheckpoint,onProgress:s=>{localSummary='Indexing local files · '+s.scanned+' checked · '+s.eligible+' eligible · '+s.large+' over the selected limit';update();}});
   if(localAttachmentIndex.errors){localSummary+=` · ${localAttachmentIndex.errors} missing local entries skipped`;appendEvent(job,localSummary,Date.now(),'warn','files');}
   localAttachmentIndex.onClassified=hash=>{const waiting=localWaiters.get(hash);if(!waiting)return;for(const file of waiting)file.retryAt=0;localWaiters.delete(hash);engine?.wake?.();};
-  const activeIndex=localAttachmentIndex;activeIndex.onVerified=(candidate,blob,hash)=>{if(localFiles.index===activeIndex&&candidate.source==='backup')contentStore.verified.set(candidate.path,{blob,hash});};
-  localSummary='Local file index: '+localAttachmentIndex.scanned+' files checked · '+localAttachmentIndex.eligible+' eligible copies · '+localAttachmentIndex.large+' at/above 10 MB · '+localAttachmentIndex.invalid+' empty/error files'+(localAttachmentIndex.truncated?' · scan limit reached':'');update();return localAttachmentIndex;
+  const activeIndex=localAttachmentIndex;
+  activeIndex.related=asset=>job?relatedFiles(job,asset):[];
+  activeIndex.verifiedCopy=candidate=>localFiles.index===activeIndex && candidate.source==='backup' && contentStore.owner===job
+    ?contentStore.verified.get(candidate.path):null;
+  activeIndex.onVerified=(candidate,blob,hash)=>{
+    if(localFiles.index===activeIndex && candidate.source==='backup')contentStore.verified.set(candidate.path,{blob,hash});
+  };
+  localSummary='Local file index: '+localAttachmentIndex.scanned+' files checked · '+localAttachmentIndex.eligible+' eligible copies · '+localAttachmentIndex.large+' above the selected limit · '+localAttachmentIndex.invalid+' empty/error files'+(localAttachmentIndex.truncated?' · scan limit reached':'');update();return localAttachmentIndex;
 }
-async function reuseLocalAttachment(asset,basename){
-  if(asset.refresh&&!validHash(asset.remoteSha256)||job.options.downloadImages===false&&isImage(asset))return null;const inventory=await buildLocalAttachmentIndex();
-  let checked=0;for(const candidate of iterateLocalCopyCandidates(inventory,asset)){await localCheckpoint();if(checked++>=8){const hash=validHash(asset.remoteSha256 || asset.sha256);if(hash){let waiting=localWaiters.get(hash);if(!waiting)localWaiters.set(hash,waiting=new Set());waiting.add(asset);}return {localPending:true,status:'deferred',autoRetry:true,batchPending:true,error:null};}const file=await verifyLocalCopy(candidate,asset,inventory,byteHash);if(!file)continue;await localCheckpoint();localWaiters.get(validHash(asset.remoteSha256 || asset.sha256))?.delete(asset);const saved=await contentStore.save(file,asset,{source:'local-copy',maxBytes:downloadLimit(asset,job.options)});return {name:asset.name,id:asset.id,...saved,mime:file.type || asset.mime || null};}
-  localWaiters.get(validHash(asset.remoteSha256 || asset.sha256))?.delete(asset);
+async function reuseLocalAttachment(asset){
+  const hash=validHash(asset.remoteSha256 || asset.sha256),maxBytes=downloadLimit(asset,job.options);
+  if(asset.refresh&&!validHash(asset.remoteSha256) || !hash&&!asset.id&&!asset.fileId&&!asset.libraryId ||
+     job.options.downloadImages===false&&isImage(asset) || asset.size!=null&&asset.size>maxBytes)return null;
+  const inventory=await buildLocalAttachmentIndex();
+  let checked=0;
+  for(const candidate of iterateLocalCopyCandidates(inventory,asset)){
+    await localCheckpoint();
+    if(candidate.size>maxBytes)continue;
+    if(checked++>=8){
+      if(hash && asset.sourceKind!=='chat'){
+        let waiting=localWaiters.get(hash);
+        if(!waiting)localWaiters.set(hash,waiting=new Set());
+        waiting.add(asset);
+      }
+      return {localPending:true,status:'deferred',autoRetry:true,batchPending:true,error:null};
+    }
+    const file=await verifyLocalCopy(candidate,asset,inventory,byteHash,maxBytes);
+    if(!file)continue;
+    await localCheckpoint();
+    localWaiters.get(hash)?.delete(asset);
+    const saved=candidate.source==='backup' && safeContentPath(candidate.path)
+      ? {status:'saved',source:'existing-local',refresh:false,path:candidate.path,sha256:await byteHash(file),size:file.size,duplicate:true}
+      : await contentStore.save(file,asset,{source:'local-copy',maxBytes});
+    return {name:asset.name,id:asset.id,...saved,mime:file.type || asset.mime || null};
+  }
+  localWaiters.get(hash)?.delete(asset);
   return null;
 }
 
-async function validateSavedAttachment(asset,prior){
-  if(!prior?.path || !prior.path.startsWith('attachments/') || prior.path.split('/').some(p=>!p || p==='..'))return null;
-  try{
-    let directory=root;const parts=prior.path.split('/');for(const p of parts.slice(0,-1))directory=await directory.getDirectoryHandle(p);
-    const file=await(await directory.getFileHandle(parts.at(-1))).getFile(),envelope=attachmentError(await file.slice(0,8192).text());
-    if(envelope){
-      // Preserve evidence in a separate folder before removing the fake document.
-      await write('attachment-errors/'+parts.slice(1).join('/')+'.error-response.json',file);
-      await directory.removeEntry(parts.at(-1));localFiles.remove('backup',prior.path);return null;
-    }
-    if(file.size===0 || file.size>(isArchiveName(prior.name || asset.name)?ARCHIVE_FILE_LIMIT:ATTACHMENT_MAX_BYTES) || asset.size && file.size!==Number(asset.size))return null;
-    const hash=await byteHash(file);if(validHash(prior.sha256)&&hash!==prior.sha256 || validHash(asset.remoteSha256)&&hash!==asset.remoteSha256)return null;const reused=await contentStore.find(hash,{size:file.size,exclude:prior,maxBytes:isArchiveName(prior.name || asset.name)?ARCHIVE_FILE_LIMIT:ATTACHMENT_MAX_BYTES});return {...prior,...reused,name:asset.name,id:asset.id,status:'saved',imageExcluded:false,error:undefined,autoRetry:false,size:file.size,sha256:hash,validatedAt:Date.now()};
-  }catch(e){if(e.name==='NotFoundError')return null;throw e;}
+function validateSavedAttachment(asset,prior){
+  return validateSavedCopy(asset,prior,contentStore,async(path,file)=>{
+    // Preserve error envelopes separately before removing the fake document.
+    await write('attachment-errors/'+path.slice('attachments/'.length)+'.error-response.json',file);
+    await removeContent(path);
+  });
 }
-async function backupAttachments(entry,data,basename,beforeRequest,{maxTransfers=Infinity,maxItems=Infinity}={}){
-  const original=extractAttachments(data);
-  if(job.options.prioritizeArchives)original.sort((a,b)=>Number(archivePriority(b,job.options))-Number(archivePriority(a,job.options)));
-  const cursor=Math.max(0,(entry.attachmentCursor || 0)%Math.max(1,original.length)),assets=[...original.slice(cursor),...original.slice(0,cursor)],results=[];let transfers=0;
-  const already=new Map((entry.attachments || []).map(a=>[String(a.id || a.name),a]));observeChatFiles(job,entry.id,assets);if(!assets.length)return results;
-  for(const [assetIndex,asset] of assets.entries()){
-    entry.attachmentCursor=(cursor+assetIndex+1)%assets.length;
-    if(assetIndex>=maxItems){for(const remaining of assets.slice(assetIndex)){const old=already.get(String(remaining.id || remaining.name));results.push(old?.status==='saved'?old:{name:remaining.name,id:remaining.id,status:'deferred',size:remaining.size || null,autoRetry:true,batchPending:true});}entry.attachmentCursor=(cursor+assetIndex)%assets.length;break;}
-    const maxBytes=downloadLimit(asset,job.options);
-    const prior=already.get(String(asset.id || asset.name)),dest=`attachments/${basename}/${safeName(asset.name || asset.id || 'attachment',120)}`;
-    const push=(result,failure=false)=>{const {urls,asset_pointer,...metadata}=asset;results.push(rememberFileResult(job,asset,{...metadata,...result},{failure}));};
-    const verified=prior?.path || validHash(asset.remoteSha256)?await validateSavedAttachment(asset,prior?.path?prior:{...prior,name:asset.name,id:asset.id,path:dest,source:'existing-local'}):null;if(verified){push(verified);continue;}
-    if(job.options.downloadImages===false && isImage(asset)){push({name:asset.name,id:asset.id,mime:asset.mime,status:'manual',imageExcluded:true,size:asset.size || null,autoRetry:false});continue;}
-    const linked=await contentStore.findFor(asset,{maxBytes});if(linked){push(linked);continue;}
-    const budget=sharedFileBudget(job,asset);if(budget.parked){push({name:asset.name,id:asset.id,status:'unavailable',...budget,autoRetry:false,error:'Parked after two shared file attempts. Retry this file to resume.'});continue;}
-    if(prior?.localWriteSkipped || prior?.autoRetry===false && ['unavailable','permission-unavailable'].includes(prior.status)){push(prior);continue;}
-    if(asset.size!=null && asset.size>maxBytes){push({name:asset.name,id:asset.id,status:'skipped-too-large',size:asset.size,sizeLimited:true,autoRetry:false});continue;}
-    const local=await reuseLocalAttachment(asset,basename);if(local){push(local);continue;}
-    try {
-      if(transfers>=maxTransfers){const e=new YieldAttachments('Attachment batch yielded its turn to other ready queues.');e.batchPending=true;throw e;}
-      await beforeRequest();transfers++;const prep=await bridge({op:'assetPrepare',scope,excludeImages:job.options.downloadImages===false,fileId:asset.id,candidates:[...(asset.urls || []),...sharedFileCandidates(job,asset,entry.id),...attachmentCandidates(asset,entry.id)],maxBytes,archive:maxBytes===ARCHIVE_FILE_LIMIT});
-      if(!prep.ok){
-        if([401,409].includes(prep.status))throw new Paused(prep.error || 'Reconnect to ChatGPT before downloading files.');
-        if(prep.imageExcluded){push({name:asset.name,id:asset.id,mime:prep.type,status:'manual',imageExcluded:true,size:asset.size || null,autoRetry:false});continue;}
-        if(prep.status===429){job.lastLimitSeen=Date.now();limited(job.pace,prep.retryAfter,Date.now(),Math.random(),'exporter');recordLimit(job);await db.put('jobs',scope.key,job);push({name:asset.name,id:asset.id,status:'rate-limited',size:prep.size || asset.size || null,error:prep.error || 'HTTP 429',retryAfter:prep.retryAfter || null,autoRetry:true});continue;}
-        const status=prep.status===413?'skipped-too-large':[401,403,409].includes(prep.status)?'permission-unavailable':!prep.status || prep.status>=500?'deferred':'unavailable';
-        push({name:asset.name,id:asset.id,status,size:prep.size || asset.size || null,sizeLimited:prep.status===413,error:prep.error || `HTTP ${prep.status}`,routesTried:prep.attempts || [],autoRetry:status==='deferred' || status==='unavailable'},status!=='skipped-too-large');continue;
-      }
-      const chunks=[];let offset=0;try{if(!Number.isSafeInteger(prep.size)||prep.size<1||prep.size>maxBytes)throw Error('Prepared attachment is outside its byte limit.');for(;;){await engine?.holdPoint();const part=await bridge({op:'assetChunk',key:prep.key,offset,length:384*1024});if(!part.ok){const err=new Error(part.error || 'Attachment chunk failed.');err.status=part.status || 0;throw err;}const bytes=decode64(part.base64);if(part.next!==offset+bytes.length || part.next<=offset && !part.done || part.next>prep.size)throw new Error('Attachment chunk made no valid progress.');chunks.push(bytes);offset=part.next;if(part.done){if(offset!==prep.size)throw new Error('Attachment bytes were incomplete.');break;}}}finally{await bridge({op:'assetRelease',key:prep.key}).catch(()=>{});}
-      const preview=new Blob(chunks);const envelope=attachmentError(await preview.slice(0,8192).text());if(envelope){const err=new Error(`Attachment service returned ${envelope}, not document bytes.`);err.status=404;throw err;}if(asset.size && offset!==Number(asset.size))throw new Error(`Attachment size mismatch: expected ${asset.size}, received ${offset}.`);
-      const blob=new Blob(chunks,{type:prep.type || asset.mime || 'application/octet-stream'});const saved=await contentStore.save(blob,asset,{maxBytes});push({name:asset.name,id:asset.id,...saved,validatedAt:Date.now(),routesTried:prep.attempts || [],mime:prep.type || asset.mime || null});
-    } catch(e){if(e instanceof Paused || localStorageFailure(e))throw e;if(e instanceof YieldAttachments){entry.attachmentCursor=(cursor+assetIndex)%assets.length;for(const remaining of assets.slice(assetIndex)){const old=already.get(String(remaining.id || remaining.name));results.push(old?.status==='saved'?old:{name:remaining.name,id:remaining.id,status:'deferred',size:remaining.size || null,error:e.message,autoRetry:true,yielded:true,batchPending:!!e.batchPending});}break;}const status=e.status===429?'rate-limited':[401,403,409].includes(e.status)?'permission-unavailable':e.status===404?'unavailable':'deferred';push({name:asset.name,id:asset.id,status,size:asset.size || null,error:e.message || String(e),autoRetry:status==='rate-limited' || status==='deferred'},status!=='rate-limited');}
+async function backupAttachments(entry,data,basename,beforeRequest,options={}){
+  return attachmentBatch(job,entry,options.assets || extractAttachments(data),basename,{
+    checkpoint:localCheckpoint,validate:validateSavedAttachment,search:reuseLocalAttachment,
+    find:(asset,maxBytes)=>findExistingFile(asset,contentStore,savedCatalog,maxBytes,{probeDestination:false}),
+    transfer:(asset,maxBytes)=>transferAttachment(asset,maxBytes,entry,beforeRequest)
+  },options);
+}
+async function transferAttachment(asset,maxBytes,entry,beforeRequest){
+  await beforeRequest();const prep=await bridge({op:'assetPrepare',scope,excludeImages:job.options.downloadImages===false,fileId:asset.id,candidates:[...(asset.urls || []),...sharedFileCandidates(job,asset,entry.id),...attachmentCandidates(asset,entry.id)],maxBytes,archive:maxBytes===ARCHIVE_FILE_LIMIT});
+  if(!prep.ok){
+    if([401,409].includes(prep.status))throw new Paused(prep.error || 'Reconnect to ChatGPT before downloading files.');
+    if(prep.imageExcluded){return {result:{name:asset.name,id:asset.id,mime:prep.type,status:'manual',imageExcluded:true,size:asset.size || null,autoRetry:false}};}
+    if(prep.status===429){job.lastLimitSeen=Date.now();limited(job.pace,prep.retryAfter,Date.now(),Math.random(),'exporter');recordLimit(job);await db.put('jobs',scope.key,job);return {result:{name:asset.name,id:asset.id,status:'rate-limited',size:prep.size || asset.size || null,error:prep.error || 'HTTP 429',retryAfter:prep.retryAfter || null,autoRetry:true}};}
+    const status=prep.status===413?'skipped-too-large':[401,403,409].includes(prep.status)?'permission-unavailable':!prep.status || prep.status>=500?'deferred':'unavailable';
+    return {result:{name:asset.name,id:asset.id,status,size:prep.size || asset.size || null,sizeLimited:prep.status===413,error:prep.error || `HTTP ${prep.status}`,routesTried:prep.attempts || [],autoRetry:status==='deferred' || status==='unavailable'},failure:status!=='skipped-too-large'};
   }
-  return results;
+  const chunks=[];let offset=0;try{if(!Number.isSafeInteger(prep.size)||prep.size<1||prep.size>maxBytes)throw Error('Prepared attachment is outside its byte limit.');for(;;){await engine?.holdPoint();const part=await bridge({op:'assetChunk',key:prep.key,offset,length:384*1024});if(!part.ok){const err=new Error(part.error || 'Attachment chunk failed.');err.status=part.status || 0;throw err;}const bytes=decode64(part.base64);if(part.next!==offset+bytes.length || part.next<=offset && !part.done || part.next>prep.size)throw new Error('Attachment chunk made no valid progress.');chunks.push(bytes);offset=part.next;if(part.done){if(offset!==prep.size)throw new Error('Attachment bytes were incomplete.');break;}}}finally{await bridge({op:'assetRelease',key:prep.key}).catch(()=>{});}
+  const preview=new Blob(chunks);const envelope=attachmentError(await preview.slice(0,8192).text());if(envelope){const err=new Error(`Attachment service returned ${envelope}, not document bytes.`);err.status=404;throw err;}if(asset.size && offset!==Number(asset.size))throw new Error(`Attachment size mismatch: expected ${asset.size}, received ${offset}.`);
+  const blob=new Blob(chunks,{type:prep.type || asset.mime || 'application/octet-stream'});const saved=await contentStore.save(blob,asset,{maxBytes});return {result:{name:asset.name,id:asset.id,...saved,validatedAt:Date.now(),routesTried:prep.attempts || [],mime:prep.type || asset.mime || null}};
 }
 
 async function ensureLibraryJob(){if(!connected || !scope)throw new Paused('Connect to ChatGPT first.');await folderReady(true);job ||= newJob(scope);job.options.library=true;$('library-enabled').checked=true;}
 async function fileAt(path){let d=root;const parts=path.split('/');for(const p of parts.slice(0,-1))d=await d.getDirectoryHandle(p);return (await d.getFileHandle(parts.at(-1))).getFile();}
 async function byteHash(blob){return contentHash(blob);}
 async function verifyLibraryFile(f){
-  try{const {blob:disk,hash}=await contentStore.inspect(f.path || libraryPath(f));if(f.sha256 && hash!==f.sha256 || f.remoteSha256 && hash!==f.remoteSha256 || f.size!=null&&disk.size!==f.size&&!validHash(f.sha256 || f.remoteSha256))return false;f.sha256=hash;f.size=disk.size;return true;}
+  // The queue compares each reference against these actual bytes independently.
+  try{const {blob:disk,hash}=await contentStore.inspect(f.path);f.sha256=hash;f.size=disk.size;return true;}
   catch(e){if(['NotFoundError','TypeMismatchError'].includes(e.name)||/empty, too large/.test(e.message))return false;throw e;}
 }
+function resolveCurrentFile(file){
+  return resolveLibraryFile(file,job.options,contentStore,savedCatalog,reuseLocalAttachment);
+}
 async function downloadLibraryFile(f,beforeRequest){
-  const dest=libraryPath(f);
   const maxBytes=downloadLimit(f,job.options);
-  if(f.size!=null&&f.size>maxBytes)return {status:'manual',sizeLimited:true,autoRetry:false,error:'Above this file’s automatic-download limit.'};
-  if(!f.refresh){
-    try{const disk=await fileAt(f.path || dest);if(disk.size>0 && disk.size<=maxBytes && !attachmentError(await disk.slice(0,8192).text())){const hash=await byteHash(disk);if((f.size===null || disk.size===f.size || validHash(f.sha256 || f.remoteSha256))&&(!f.sha256 || f.sha256===hash)&&(!f.remoteSha256 || f.remoteSha256===hash))return await contentStore.find(hash,{size:disk.size,maxBytes,exclude:f}) || {status:'saved',source:'existing-local',refresh:false,size:disk.size,path:f.path || dest,sha256:hash};}}catch(e){if(!['NotFoundError','TypeMismatchError'].includes(e.name))throw e;}
-    // A local name+size match also requires a reported SHA-256 before reuse.
-    const local=await reuseLocalAttachment(f);if(local)return local;
-  }
-  if(job.options.downloadImages===false && isImage(f))return {status:'manual',imageExcluded:true,error:null};
-  const reused=await contentStore.findFor(f,{maxBytes});if(reused)return reused;
   await beforeRequest();const prep=await bridge({op:'assetPrepare',scope,excludeImages:job.options.downloadImages===false,fileId:f.fileId || f.id,library:true,candidates:sharedFileCandidates(job,f),maxBytes,archive:maxBytes===ARCHIVE_FILE_LIMIT});
   if(!prep.ok){if(prep.imageExcluded)return {status:'manual',imageExcluded:true,mime:prep.type,error:null};if([401,409].includes(prep.status))throw new Paused(prep.error || 'Reconnect to ChatGPT before downloading Library files.');return {status:prep.status===413?'manual':'deferred',sizeLimited:prep.status===413,httpStatus:prep.status,retryAfter:prep.retryAfter,routesTried:prep.attempts || [],size:prep.size ?? f.size,error:prep.error || 'HTTP '+prep.status};}
   const chunks=[];let offset=0;
@@ -407,27 +452,61 @@ async function maintenanceTurn(){
   if(!job||!root||!connected||detecting||!canEdit||engine?.held||engine?.stopped||job.options.mode==='index-only')return false;
   await engine?.holdPoint?.();const inventory=localFiles.index;let candidate;if(inventory)for(const bucket of inventory.unclassified.values()){candidate=bucket.values().next().value;if(candidate)break;}
   const state=job.localMaintenance ||= {checked:0,linked:0,errors:[]};
-  if(candidate){state.stage='hashing';update();await verifyLocalCopy(candidate,{remoteSha256:candidate.hash,size:candidate.size},inventory,byteHash);await engine?.holdPoint?.();state.checked++;state.lastProgressAt=Date.now();state.stage='idle';}
+  const previousLinks=state.linked;
+  if(candidate){state.stage='hashing';update();await verifyLocalCopy(candidate,{remoteSha256:candidate.hash,size:candidate.size},inventory,byteHash,downloadLimit(candidate,job.options));await engine?.holdPoint?.();state.checked++;state.lastProgressAt=Date.now();state.stage='idle';}
   else if(!await contentStore.maintenanceTurn())return false;
   state.deferred=(inventory?.unclassifiedCount || 0)+contentStore.references().pendingPaths.size;
-  maintenanceDirty++;if(maintenanceDirty>=250||Date.now()-lastMaintenanceSave>=2000){await flushMaintenance();await engineReport(job);}update();await sleep(0);return true;
+  if(!candidate)maintenanceDirty++;
+  if(maintenanceDirty && (maintenanceDirty>=250 || Date.now()-lastMaintenanceSave>=15000)){
+    await flushMaintenance();
+    if(state.linked!==previousLinks)await engineReport(job);
+  }update();await sleep(0);return true;
 }
 async function deduplicateFiles(){
   if(running || !canEdit || initializing)return;await ensureLibraryJob();const previous=job.status;running=true;engine={stopped:false,held:false,holdPoint:async()=>{while(engine.held&&!engine.stopped)await sleep(250);if(engine.stopped)throw new Paused('Stopped by you. Verified copies and file links are retained.');}};job.status='running';job.phase='local';job.message='Checking saved files by SHA-256 and comparing version metadata…';update();
   try{const result=await contentStore.deduplicate();await localFiles.flush();job.message=`Smart scan: ${result.checked} local files checked; ${result.linked} references linked to identical content; ${result.removed} duplicate copies removed${result.errors.length?'; '+result.errors.length+' files need inspection':''}. Distinct versions are retained.`;appendEvent(job,job.message,Date.now(),'info','library');job.status=previous==='watching'?'watching':previous || 'ready';}
   catch(e){job.status='paused';job.message=e.message;throw e;}finally{job.phase=null;running=false;engine=null;await db.put('jobs',scope.key,job);await report(job);update();}
 }
-function renderLibrary(){libraryPanel?.update(job,{running,canEdit,initializing});}
+function renderLibrary(){libraryPanel?.update(job,{running,canEdit,initializing:initializing||detecting});}
 
 async function reconcileLocalAttachments(){
-  if(!job || !root)return {matched:0,checked:0};const inventory=await buildLocalAttachmentIndex();const libraryGranted=await attachmentLibraryReady(false);let matched=0,checked=0;for(const f of Object.values(job.library?.entries || {}))if(['pending','deferred'].includes(f.status)&&!f.parked){checked++;const local=await reuseLocalAttachment(f);if(local&&!local.localPending){rememberFileResult(job,f,local);matched++;}}
-  for(const entry of Object.values(job.entries || {})){
-    if(entry.status!=='saved')continue;const key=`${scope.key}:${entry.id}`;let cached=await db.get('chats',key);if(!cached?.data)cached=await diskRead(entry.id);if(!cached?.data)continue;
-    const assets=extractAttachments(cached.data);if(!assets.length)continue;checked+=assets.length;const prior=new Map((entry.attachments || []).map(a=>[String(a.id || a.name),a])),next=[];let unresolvedAuto=false;
-    for(const asset of assets){const existing=prior.get(String(asset.id || asset.name));if(existing?.status==='saved' || existing?.status==='unverified'){const validated=await validateSavedAttachment(asset,existing);if(validated){next.push(validated);continue;}existing.status='deferred';existing.autoRetry=true;existing.error='Previously saved attachment is missing or invalid; queued for retrieval.';}const local=await reuseLocalAttachment(asset,entry.basename || entry.id);if(local&&!local.localPending){next.push(local);matched++;continue;}if(existing){next.push(existing);if(existing.autoRetry!==false && ['deferred','rate-limited'].includes(existing.status))unresolvedAuto=true;}else unresolvedAuto=true;}
-    if(next.length)entry.attachments=next;entry.attachmentStateRevision=ATTACHMENT_STATE_REVISION;entry.attachmentPending=unresolvedAuto;entry.attachmentRetryAt=0;
+  if(!job || !root)return {matched:0,checked:0};
+  const inventory=await buildLocalAttachmentIndex(),libraryGranted=await attachmentLibraryReady(false);
+  let matched=0,checked=0,last=0;
+  const progress=()=>{
+    if(Date.now()-last<300)return;
+    last=Date.now();
+    localSummary=`Checking local copies · ${checked.toLocaleString()} references · ${matched.toLocaleString()} verified`;
+    update();
+  };
+  for(const f of Object.values(job.library?.entries || {})){
+    if(!['pending','deferred'].includes(f.status) || f.parked)continue;
+    checked++;progress();
+    const local=await resolveCurrentFile(f);
+    if(local?.status==='saved'){rememberFileResult(job,f,local);matched++;}
   }
-  const source=libraryGranted?'backup + chosen and remembered files folders':'backup + remembered permitted folders';localSummary=`Local scan: ${inventory.scanned} files · ${matched} copies reused · ${inventory.large} at/above 10 MB. Unmatched files need a native-ID index with a verified hash, or an expected SHA-256; names and sizes alone do not prove identity.`;
+  for(const entry of Object.values(job.entries || {})){
+    if(entry.status!=='saved')continue;
+    const key=`${scope.key}:${entry.id}`;
+    let cached=await db.get('chats',key);
+    if(!cached?.data)cached=await diskRead(entry.id);
+    if(!cached?.data)continue;
+    const assets=extractAttachments(cached.data);
+    if(!assets.length)continue;
+    observeChatFiles(job,entry.id,assets);
+    // Use the same validator and identity checks as a scheduled turn. Never
+    // invoke the bridge, spend an attempt or reset a parked file on rescan.
+    const next=await backupAttachments(entry,null,entry.basename || entry.id,null,{assets,localOnly:true});
+    checked+=assets.length;
+    matched+=next.filter(f=>f.status==='saved').length;
+    progress();
+    replaceAttachmentReferences(job,entry,next);
+    entry.attachmentStateRevision=ATTACHMENT_STATE_REVISION;
+    const pending=next.filter(f=>f.autoRetry!==false && ['deferred','rate-limited'].includes(f.status));
+    entry.attachmentPending=pending.length>0;
+    entry.attachmentRetryAt=pending.length?Math.min(...pending.map(f=>f.retryAt || 0)):0;
+  }
+  const source=libraryGranted?'backup + chosen and remembered files folders':'backup + remembered permitted folders';localSummary=`Local scan: ${inventory.scanned} files · ${matched} references verified · ${inventory.large} above the selected limit. Unmatched files need a native-ID index with a verified hash, or an expected SHA-256; names and sizes alone do not prove identity.`;
   job.events ||= [];job.events.push({at:Date.now(),message:`Local attachment reconciliation: ${matched} file${matched===1?'':'s'} reused/copied from disk; ${checked-matched} attachment reference${checked-matched===1?'':'s'} not matched locally. Scanned ${inventory.scanned} permitted file${inventory.scanned===1?'':'s'} from ${source}${inventory.truncated?' (scan cap reached)':''}.`});job.events=job.events.slice(-1500);await db.put('jobs',scope.key,job);await report(job);update();return {matched,checked,scanned:inventory.scanned,libraryGranted};
 }
 function resetSourcesForScan(reason='Rescanning lists for new / changed chats…') {job.sources=newJob(scope,{archived:$('archived').checked,projects:$('projects').checked}).sources;job.options.archived=$('archived').checked;job.options.projects=$('projects').checked;job.discoveryAudit={round:0,baseline:Object.keys(job.entries || {}).length,stable:false,lastVerifiedAt:job.discoveryAudit?.verifiedAt || 0};job.discoveryUncertain=false;sensed.at=0;job.status='ready';job.message=reason;job.schedule ||= {};job.schedule.fullScanPending=true;job.schedule.lastScanAttemptAt=Date.now();job.schedule.nextScanAt=Date.now()+(job.schedule.intervalMs || 10800000);}
@@ -455,13 +534,26 @@ async function start(auto=false,observed=false) {
   if(!auto)job.schedule.suspended=false;
   refreshArchiveEligibility(job);
   addIds();if(opts.library)queueLibraryScan(job);
-  if(opts.passive && !job.schedule.suspended && !hasReadyWork(job) && !watchCheckDue(job) && !observed){
+  const idle=!observed && !watchCheckDue(job) && !hasReadyWork(job);
+  if(opts.passive && !job.schedule.suspended && idle){
     enterWatching(job);await db.put('jobs',scope.key,job);update();return;
   }
-  if(!observed && !hasReadyWork(job) && !watchCheckDue(job) && ['complete','incomplete','indexed','watching'].includes(job.status)){if(job.status==='watching')job.status=job.lastRunStatus || 'complete';await db.put('jobs',scope.key,job);update();return;}
-  running=true;update();engine=new Engine(job,{save:j=>db.put('jobs',scope.key,j),changed:update,request:async(path,expected,lastLimitSeen)=>{try {return await bridge({op:'get',path,scope:expected,lastLimitSeen});}catch {throw new Paused('The connected ChatGPT tab closed or navigated away. Click Connect, then resume.');}},refresh:async()=>{const r=await bridge({op:'context'});if (!r.ok) throw new Paused(r.error || 'Please sign in to ChatGPT again.');},cacheGet:key=>db.get('chats',key),cachePut:(key,value)=>db.put('chats',key,value),inventory:async s=>[...await db.cacheInventory(s.key),...await diskInventory()],diskRead,sense,write,report:engineReport,index,recover,hash:hashData,revisionHash,attachments:backupAttachments,libraryList:(source,expected)=>bridge({op:'libraryList',source,scope:expected,lastLimitSeen:job.lastLimitSeen || 0}),libraryDownload:downloadLibraryFile,libraryVerify:verifyLibraryFile,maintenance:maintenanceTurn,libraryLimit:e=>{limited(job.pace,e.retryAfter);recordLimit(job);},online:()=>navigator.onLine});
-  try {await engine.run();if(opts.passive && !job.schedule.suspended && ['complete','incomplete','indexed'].includes(job.status)){enterWatching(job);await db.put('jobs',scope.key,job);await report(job);}} finally {
-    try{await localFiles.flush();await flushMaintenance();if(job && root)await catalogWriter.report(job,root,true);}
+  if(idle && ['complete','incomplete','indexed','watching'].includes(job.status)){if(job.status==='watching')job.status=job.lastRunStatus || 'complete';await db.put('jobs',scope.key,job);update();return;}
+  running=true;update();engine=new Engine(job,{save:j=>db.put('jobs',scope.key,j),changed:update,request:async(path,expected,lastLimitSeen)=>{try {return await bridge({op:'get',path,scope:expected,lastLimitSeen});}catch {throw new Paused('The connected ChatGPT tab closed or navigated away. Click Connect, then resume.');}},refresh:async()=>{const r=await bridge({op:'context'});if (!r.ok) throw new Paused(r.error || 'Please sign in to ChatGPT again.');},cacheGet:key=>db.get('chats',key),cachePut:(key,value)=>db.put('chats',key,value),inventory:async s=>[...await db.cacheInventory(s.key),...await diskInventory()],diskRead,sense,write,transcriptWritten,report:engineReport,index,recover,hash:hashData,revisionHash,attachments:backupAttachments,libraryList:(source,expected)=>bridge({op:'libraryList',source,scope:expected,lastLimitSeen:job.lastLimitSeen || 0}),libraryResolve:resolveCurrentFile,libraryDownload:downloadLibraryFile,libraryVerify:verifyLibraryFile,maintenance:maintenanceTurn,libraryLimit:e=>{limited(job.pace,e.retryAfter);recordLimit(job);},online:()=>navigator.onLine});
+  try {
+    await engine.run();
+    if(opts.passive && !job.schedule.suspended && ['complete','incomplete','indexed'].includes(job.status)){
+      // The engine has just written its final catalogs. Watching changes
+      // scheduling, not the saved rows. Keep that transition in the local job.
+      enterWatching(job);
+      await db.put('jobs',scope.key,job);
+    }
+  } finally {
+    try{
+      await localFiles.flush();
+      await flushMaintenance();
+      if(job && root && engine.stopped)await report(job);
+    }
     finally{running=false;update();}
   }
   }finally{
@@ -488,17 +580,28 @@ async function passiveTick(){
   }catch(e){job.message=`Passive watcher deferred: ${e.message || e}`;await db.put('jobs',scope.key,job).catch(()=>{});update();}finally{passiveBusy=false;}
 }
 async function init() {
-  await setupUpdates(document,chrome.runtime,VERSION,{db,isIdle:(own=false)=>canEdit&&!initializing&&!running&&(!starting||own)&&!detecting&&!connecting&&!passiveBusy&&job?.status!=='held',block:value=>{installBusy=value;starting=value;update();}});
+  await setupUpdates(document,chrome.runtime,VERSION,{db,isIdle:(own=false)=>canEdit&&!initializing&&!running&&(!starting||own)&&!detecting&&!connecting&&!passiveBusy&&!backupHealth?.busy&&job?.status!=='held',block:value=>{installBusy=value;starting=value;update();}});
   logPanel=new LogPanel(document,{download,onError:error});
   bind('viewer-refresh',()=>{
     if(handoff.busy || !handoff.target?.error || handoff.target.job!==job)return;
     handoff.request(job,handoff.target.root,{idle:true});
     update();
   });
-  libraryPanel=new LibraryPanel(document,{onError:error,retry:async id=>{if(running || !canEdit || initializing)return;await ensureLibraryJob();if(!retryLinkedFile(job,job.library.entries[id] || Object.values(job.fileLinks?.sources || {}).find(f=>f.sourceKey===id || f.id===id)))return;await db.put('jobs',scope.key,job);await report(job);update();await start(false,true);}});
+  backupHealth=new BackupHealth(document);
+  libraryPanel=new LibraryPanel(document,{onError:error,retry:async id=>{if(running || detecting || !canEdit || initializing)return;await ensureLibraryJob();if(!retryLinkedFile(job,job.library.entries[id] || Object.values(job.fileLinks?.sources || {}).find(f=>f.sourceKey===id || f.id===id)))return;await db.put('jobs',scope.key,job);await report(job);update();await start(false,true);}});
   bind('library-deduplicate',deduplicateFiles);
   bind('library-scan',async()=>{await ensureLibraryJob();queueLibraryScan(job,Date.now(),true);await db.put('jobs',scope.key,job);await start(false,true);});
-  bind('library-retry',async()=>{await ensureLibraryJob();for(const f of fileReferences(job))if(f.parked || ['unavailable','permission-unavailable'].includes(f.status))retryLinkedFile(job,f);await db.put('jobs',scope.key,job);await report(job);await start(false,true);});
+  bind('library-retry',async()=>{
+    if(running || starting || detecting)return;
+    beginDetection();
+    try{
+      await ensureLibraryJob();
+      const retry=fileReferences(job).filter(f=>f.parked || ['unavailable','permission-unavailable'].includes(f.status));
+      if(!retryLinkedFiles(job,retry))return;
+      await db.put('jobs',scope.key,job);await report(job);
+    } finally {endDetection();}
+    await start(false,true);
+  });
   bind('library-index',()=>{if(job)download(new Blob([JSON.stringify(libraryIndex(job),null,2)],{type:'application/json'}),'chatgpt-library-index.json');});
   bind('library-manual',()=>{if(job)download(new Blob([catalogHTML(job,true)],{type:'text/html'}),'chatgpt-library-manual-downloads.html');});
 
@@ -517,7 +620,7 @@ async function init() {
     if(!scope)throw new Paused('Connect to ChatGPT first.');const next=await showDirectoryPicker(pickerOptions('library'));await resetLocalIndex();attachmentLibrary=next;await db.put('meta',`attachmentLibrary:${scope.key}`,attachmentLibrary);await rememberLocation(attachmentLibrary,'library');
     beginDetection();try{await buildLocalAttachmentIndex();if(folder){await folderReady(false);diskFiles=null;diskIndexEntries=null;await detectLocalState();await reconcileLocalAttachments();}}finally{endDetection();}
   });
-  bind('local-rescan',async()=>{beginDetection();try{diskFiles=null;diskIndexEntries=null;if(folder)await detectLocalState();await buildLocalAttachmentIndex(true);contentStore.reset();if(job&&root)await reconcileLocalAttachments();}finally{endDetection();}});
+  bind('local-rescan',async()=>{if(detecting || starting || running)return;beginDetection();try{savedCatalog=null;diskFiles=null;diskIndexEntries=null;if(folder)await detectLocalState();await buildLocalAttachmentIndex(true);contentStore.reset();if(job&&root)await reconcileLocalAttachments();}finally{endDetection();}});
   bind('repair-attachments',async()=>{
     if(!job || !connected)throw new Paused('Connect to ChatGPT first.');await folderReady(true);
     let queued=0;for(const e of Object.values(job.entries || {}))if(repairAttachmentEntry(e,true))queued++;

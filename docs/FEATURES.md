@@ -1,6 +1,27 @@
 # Complete feature guide
 
-Exporter 2.4.27 · [Install and quick start](../README.md#install-in-edge) · [Every version](HISTORY.md) · [Appearance](APPEARANCE.md) · [Validation](VALIDATION.md)
+Exporter 2.4.28 · [Install and quick start](../README.md#install-in-edge) · [Every version](HISTORY.md) · [Appearance](APPEARANCE.md) · [Validation](VALIDATION.md)
+
+## Check a backup and understand the queue
+
+Use **Backup overview → Check local backup** to inspect the selected account’s exported conversation and Library indexes. This runs locally in a worker. It never requests a chat, downloads an attachment, modifies a queue or writes into your backup.
+
+| Control | What to expect |
+| --- | --- |
+| Quick · presence and sizes | Checks nonempty transcript JSON, referenced Markdown, saved files and recorded file sizes. It can run alongside a backup. If an index changes, repeat when idle. |
+| Full · verify SHA-256 | Stop the run first. Parses transcript JSON and checks conversation identity. Compares SHA-256 over the parsed conversation in exporter order, and over the original bytes for files with recorded hashes. One read can verify many references sharing a path. |
+| Cancel | Stops the worker. Changing accounts or folders clears the prior result. |
+| Save audit JSON | Saves counts and all findings. The dashboard shows the first eight. Relative paths may reveal filenames or titles, so keep this report private. |
+
+A path can exist even if its contents changed. References without a recorded hash cannot pass a hash comparison. Older copies from failed refreshes, retired conversations and index-only links are separate from current saved transcripts. The audit follows the indexes, so unlisted files require **Rescan local folders**. An audit reads indexes and transcript JSON up to 64 MiB each and checks file hashes up to 125 MB.
+
+**Queue details and recent progress** shows ready chats, attachment passes, eligible file references, discovery, local search, retry deadlines, current validation and last completed work. **In queue**, **Parked**, **Manual** and **Duplicates** clear stale Library search text and open their filter. An item can be listed in both chat and Library while sharing bytes, cooldown and failure history. A shared failure blocks related routes until an explicit retry. The retry controls leave saved, retired and historical rows alone.
+
+**Rescan local folders** is a separate reconciliation action. It can update the local indexes, copy verified external matches into the backup and queue missing work. It does not initiate a remote file transfer. Names, sizes and timestamps help select candidates. A verified digest or unambiguous native association is required for automatic reuse. A chat image can link to its verified original despite a different preview size only when the native file ID, image type and version evidence agree. Open the original message for embedded previews with no standalone route. Ambiguous or new versions can still require a download.
+
+After an interruption, the exporter reuses checked list timestamps only for the corresponding saved body. A newer server revision still queues work. A changed canonical transcript with conflicting recorded hash and no newer revision is flagged for review. Retrying recovery writes a separate file. A matching portable checkpoint up to 128 MiB can restore the queue when browser state is missing. If both queues are absent, a matching Library index with explicit Library source references can rebuild native rows. A restored saved row requires verification before credit.
+
+The exporter batches recoverable local links, retains preflight pacing and completed transfer checkpoints, and spaces large portable reports according to write time. During a long run, on-disk reports may lag the browser queue. Stop flushes progress. Keep the same browser profile and grant access again if prompted.
 
 ### Recovering Viewer metadata
 

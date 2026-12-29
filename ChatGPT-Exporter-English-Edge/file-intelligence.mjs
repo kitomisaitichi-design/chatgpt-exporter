@@ -1,5 +1,5 @@
 import {missingLocalFile} from './local-io.mjs';
-import {fileReferences,relatedFiles,compatibleFile,rememberFileResult,createFileLookup,registerFileReference,invalidateFileLookup} from './file-links.mjs';
+import {fileReferences,relatedFiles,compatibleFile,conflictingIdentity,rememberFileResult,createFileLookup,registerFileReference,invalidateFileLookup} from './file-links.mjs';
 export {fileReferences} from './file-links.mjs';
 import {epoch,safeName,attachmentError,ATTACHMENT_MAX_BYTES,compareText} from './core.mjs';
 import {ARCHIVE_FILE_LIMIT,downloadLimit,isArchiveName} from './archive-downloads.mjs';
@@ -13,7 +13,7 @@ export function applyImagePreference(job){
     else if(job.options?.downloadImages!==false && f.imageExcluded){f.imageExcluded=false;f.status=f.parked?'unavailable':f.external || f.size!=null&&f.size>downloadLimit(f,job.options)?'manual':'pending';}
   }
 }
-export const safeContentPath=value=>typeof value==='string' && value.startsWith('attachments/') && !value.includes('\\') && !/[\x00-\x1f]/.test(value) && value.split('/').every(p=>p && p!=='.' && p!=='..');
+export const safeContentPath=value=>typeof value==='string' && value.startsWith('attachments/') && !/[\\:\x00-\x1f]/.test(value) && value.split('/').every(p=>p && p!=='.' && p!=='..');
 const verifiedBlobs=new WeakMap();let hashTask=Promise.resolve();
 export async function contentHash(blob){let task=verifiedBlobs.get(blob);if(!task){task=hashTask.then(async()=>Array.from(new Uint8Array(await crypto.subtle.digest('SHA-256',await blob.arrayBuffer()))).map(x=>x.toString(16).padStart(2,'0')).join(''));verifiedBlobs.set(blob,task);hashTask=task.catch(()=>{});task.catch(()=>verifiedBlobs.delete(blob));}return task;}
 export function rememberVerifiedBlob(blob,hash){if(validHash(hash))verifiedBlobs.set(blob,Promise.resolve(validHash(hash)));}
@@ -54,7 +54,12 @@ export class ContentStore {
   references(){const job=this.getJob();if(this.owner!==job)this.reset();return this.lookup=createFileLookup(job);}
   async inspect(path,maxBytes=isArchiveName(path)?ARCHIVE_FILE_LIMIT:ATTACHMENT_MAX_BYTES,{fresh=false}={}){
     if(!safeContentPath(path))throw Error('Unsafe attachment path.');
-    const blob=await this.read(path);if(blob.size===0 || blob.size>maxBytes || attachmentError(await blob.slice(0,8192).text()))throw Error('Local file is empty, too large, or an error response.');
+    const blob=await this.read(path);
+    if(blob.size===0 || blob.size>maxBytes || attachmentError(await blob.slice(0,8192).text())){
+      throw Object.assign(Error('Local file is empty, too large, or an error response.'),{
+        code:'INVALID_LOCAL_FILE',envelope:blob.size>0 && blob.size<=maxBytes?blob:null
+      });
+    }
     const prior=this.verified.get(path),unchanged=prior&&(prior.blob===blob || Number.isFinite(blob.lastModified)&&prior.blob.lastModified===blob.lastModified&&prior.blob.size===blob.size);
     const hash=!fresh&&unchanged?prior.hash:await contentHash(blob);rememberVerifiedBlob(blob,hash);const result={blob,hash};this.verified.set(path,result);return result;
   }
@@ -66,12 +71,13 @@ export class ContentStore {
     }
     return null;
   }
-  async findFor(file,{maxBytes=ATTACHMENT_MAX_BYTES}={}){
+  async findFor(file,{maxBytes=ATTACHMENT_MAX_BYTES,peers=relatedFiles(this.getJob(),file,this.references())}={}){
     const expected=validHash(file.remoteSha256 || (!file.refresh?file.sha256:null));
     const known=await this.find(expected,{size:expected?null:file.size??null,maxBytes,exclude:file});if(known)return known;
     if(file.refresh&&!expected)return null;const visited=new Set();
-    for(const f of relatedFiles(this.getJob(),file,this.references())){
-      if(f===file || f.status!=='saved' || f.refresh || !validHash(f.sha256) || !safeContentPath(f.path) || visited.has(f.path) || !compatibleFile(file,f))continue;visited.add(f.path);
+    if(!expected && conflictingIdentity(file,peers))return null;
+    for(const f of peers){
+      if(f===file || f.historical&&!expected || f.status!=='saved' || f.refresh || !validHash(f.sha256) || !safeContentPath(f.path) || visited.has(f.path) || !compatibleFile(file,f))continue;visited.add(f.path);
       try{await this.checkpoint();const checked=await this.inspect(f.path,maxBytes);if(checked.hash!==validHash(f.sha256) || expected&&checked.hash!==expected || file.size!=null&&checked.blob.size!==Number(file.size)&&!expected)continue;return {status:'saved',source:'identity-reuse',refresh:false,path:f.path,sha256:checked.hash,size:checked.blob.size,mime:f.mime || null,duplicate:true,duplicateOf:f.id};}catch(e){if(['Paused','NotAllowedError','SecurityError','QuotaExceededError'].includes(e.name))throw e;if(!['NotFoundError','TypeMismatchError'].includes(e.name)&&!/empty, too large/.test(e.message))throw e;}
     }
     return null;
@@ -102,7 +108,7 @@ export class ContentStore {
     try{
       await this.checkpoint();
       const checked=await this.inspect(path),refs=[...(lookup.byPath.get(path)||[])].filter(f=>f.status==='saved'&&!f.refresh);await this.checkpoint();
-      if(refs.some(f=>validHash(f.sha256)&&validHash(f.sha256)!==checked.hash))throw Error('Saved hash mismatch; copy retained for inspection.');
+      if(refs.some(f=>[f.sha256,f.remoteSha256].some(x=>validHash(x)&&validHash(x)!==checked.hash)))throw Error('Saved hash mismatch; copy retained for inspection.');
       state.checked++;const canonical=this.canonical.get(checked.hash);state.stage='linking';
       let target=path;if(canonical&&canonical!==path){const verified=await this.inspect(canonical);await this.checkpoint();if(verified.hash===checked.hash)target=canonical;}
       for(const f of refs){Object.assign(f,{sha256:checked.hash,size:checked.blob.size,path:target,...target!==path?{duplicate:true,duplicateOf:[...(lookup.byPath.get(target)||[])][0]?.id || null}:{}});registerFileReference(job,f);}

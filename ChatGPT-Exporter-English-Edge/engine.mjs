@@ -1,7 +1,8 @@
 import {localStorageFailure} from './local-io.mjs';
-import {seedFileSources,observeFileSource,observeChatFiles,fileReferences,sharedFileBudget,markChatSourceUnavailable,createFileLookup} from './file-links.mjs';
+import {seedFileSources,observeFileSource,observeChatFiles,sharedFileBudget,markChatSourceUnavailable,createFileLookup,replaceAttachmentReferences,invalidateFileLookup} from './file-links.mjs';
 import {pickWork,beginWork,finishWork,assetsMustYield,schedulerState,libraryPolicy} from './work-scheduler.mjs';
-import {libraryState,queueLibraryScan,libraryWork,processLibrary,mergeLibraryItem,normalizeLibraryItem} from './library.mjs';
+import {libraryState,queueLibraryScan,libraryWork,processLibrary,mergeLibraryItem,normalizeLibraryItem,LibraryQueue,queueFiles,fileCanRun} from './library.mjs';
+import {VerificationQueue} from './verification-queue.mjs';
 import {appendEvent} from './logs.mjs';
 import {VERSION,WEEKLY_BROKEN_MS,counts, limited, succeeded, relaxIdle, sourcePath, ingestPage, conversationValid, safeName, markdown,mergeEntry,validId,calendarTime,conversationTime,classifyConversation,extractAttachments,epoch} from './core.mjs';
 import {awareness,observeActivity,decide,recordAction,recordLimit,recordSuccess} from './awareness.mjs';
@@ -12,7 +13,22 @@ export class YieldAttachments extends Error {constructor(...args){super(...args)
 export class RequestError extends Error {constructor(status, message) {super(message || `ChatGPT returned HTTP ${status}`);this.status=status;}}
 export class Engine {
   constructor(job, io) {this.job=job;seedFileSources(job,(io.now || Date.now)());this.io=io;this.stopped=false;this.held=false;this.wakeRevision=0;this.cachedIds=new Set();this.now=io.now || Date.now;this.sleep=io.sleep || (ms=>new Promise(r=>setTimeout(r,ms)));}
-  async save() {this.job.updated=this.now();await this.io.save(this.job);this.io.changed?.(this.job);}
+  async save() {
+    this.job.updated=this.now();
+    await this.io.save(this.job);
+    this.localSinceSave=0;
+    this.lastSave=this.now();
+    this.io.changed?.(this.job);
+  }
+  async saveLocalProgress(){
+    // A verified local link is reconstructible on interruption. Batch these
+    // only. All network results, failures, Stop and final states save now.
+    this.localSinceSave=(this.localSinceSave || 0)+1;
+    if(this.localSinceSave>=64 || !this.lastSave || this.now()-this.lastSave>=2000){
+      await this.save();
+      await this.io.report(this.job);
+    }else this.io.changed?.(this.job);
+  }
   async holdPoint(){while(this.held){if(this.stopped)throw new Paused('Paused by you.');await this.sleep(400);}if(this.stopped)throw new Paused('Paused by you.');}
   event(message,level,category) {appendEvent(this.job,message,this.now(),level,category);}
   wake(){this.wakeRevision++;}
@@ -52,9 +68,40 @@ export class Engine {
     return snapshots;
   }
   async reconcileInventory(items=[]) {
+    if(items.length)invalidateFileLookup(this.job);
+    // A summary from the browser cache can precede this same ID on disk.
+    // It is not a live retry decision and must not erase a parked revision.
+    const existing=new Set(Object.keys(this.job.entries));
     let diskSaved=0,indexOnly=0,cacheOnly=0;this.job.phase='local';this.job.message='Reconciling the existing backup locally — no ChatGPT requests are being made.';this.io.changed?.(this.job);
     for(const item of items){
       const before={...this.job.entries[item.id]},wasRefresh=!!before.refresh;mergeEntry(this.job,{...item,localDetected:true});const e=this.job.entries[item.id];if(!e)continue;
+      if(e.remoteDeletedAt || item.deletion_verified && item.remote_deleted_at){
+        e.remoteDeletedAt ||= item.remote_deleted_at;
+        e.status='viewer-deleted';e.refresh=false;
+        (this.job.viewerDeletes ||= {})[item.id] ||= {verified:true,at:e.remoteDeletedAt,contentHash:item.contentHash};
+        continue;
+      }
+      const expected=item.indexDigest;
+      const conflict=expected && item.validated && item.diskBacked && item.contentHash!==expected &&
+        epoch(item.bodyUpdateTime || item.update_time)<=epoch(item.indexUpdateTime) &&
+        !(before.contentHash===item.contentHash && before.savedAt && epoch(before.savedAt)>epoch(item.savedAt));
+      if(conflict){
+        e.localConflict=true;
+        if(before.status==='pending' && (wasRefresh || before.localConflict || before.changeReason))continue;
+        Object.assign(e,{status:'failed',basename:item.basename,contentHash:expected,savedAt:item.savedAt,
+          refresh:false,attachmentPending:false,update_time:item.indexUpdateTime,retryAt:0,
+          error:'Local transcript SHA-256 differs. The original is kept. Retry to recover a separate copy.'});
+        if(!before.localConflict)this.event(e.error,'warn','chats');
+        continue;
+      }
+      if(before.localConflict && expected && item.contentHash===expected)e.localConflict=false;
+      if(!existing.has(item.id) && item.indexStatus==='failed' && item.lastFailureAt &&
+         epoch(before.update_time)<=epoch(item.indexUpdateTime || item.update_time)){
+        Object.assign(e,{status:'failed',brokenUntil:item.brokenUntil || 0,lastFailureAt:item.lastFailureAt,
+          lastFailureStatus:item.lastFailureStatus,contentHash:item.contentHash,basename:item.basename,
+          update_time:item.indexUpdateTime || item.update_time,refresh:!!item.contentHash,savedAt:item.savedAt});
+        continue;
+      }
       if(item.checkedUpdateTime && epoch(item.checkedUpdateTime)>epoch(e.checkedUpdateTime))e.checkedUpdateTime=item.checkedUpdateTime;
       if(item.basename && !e.basename)e.basename=item.basename;if(item.contentHash && !e.contentHash)e.contentHash=item.contentHash;if(item.contentHash && e.contentHash && e.contentHash!==item.contentHash)e.revisionHash=item.revisionHash || null;else if(item.revisionHash && !e.revisionHash)e.revisionHash=item.revisionHash;if(item.previousContentHash && !e.previousContentHash)e.previousContentHash=item.previousContentHash;if(item.revisionCount)e.revisionCount=Math.max(e.revisionCount || 0,item.revisionCount);if(item.changedAt)e.changedAt=e.changedAt || item.changedAt;if(item.savedAt)e.savedAt=e.savedAt || item.savedAt;if(item.chatKind && !e.chatKind)e.chatKind=item.chatKind;if(item.chatKindEvidence && !e.chatKindEvidence)e.chatKindEvidence=item.chatKindEvidence;if(item.project)e.project=e.project || item.project;mergeInventoryAttachments(e,item);
       if(Array.isArray(item.foundVia))e.foundVia=[...new Set([...(e.foundVia || []),...item.foundVia])];
@@ -63,9 +110,14 @@ export class Engine {
       const covers=Math.max(epoch(item.update_time),epoch(item.checkedUpdateTime))>=epoch(e.update_time) || !wasRefresh&&(before.status==='saved'||before.localPreviouslySaved)&&before.contentHash&&before.contentHash===item.contentHash;
       const verifiedPending=item.validated && item.contentHash && covers && !replyPending && !pendingBody;
       if(item.localRewrite){this.cachedIds.add(item.id);cacheOnly++;if(verifiedPending || !wasRefresh&&!e.refresh&&covers&&!pendingBody){e.status='pending';e.retryAt=0;e.refresh=false;e.localDetectedRewrite=true;e.changeReason=null;}}
-      else if(item.diskBacked){this.cachedIds.add(item.id);if(verifiedPending || !wasRefresh && !e.refresh && before.status!=='pending'){if(e.status!=='saved')diskSaved++;e.status='saved';e.error=null;e.retryAt=0;e.refresh=false;e.changeReason=null;if(item.basename)e.basename=item.basename;if(item.contentHash)e.contentHash=item.contentHash;if(!e.savedAt)e.savedAt=this.now();}}
+      else if(item.diskBacked){this.cachedIds.add(item.id);if(verifiedPending || !wasRefresh && !e.refresh && before.status!=='pending'){if(e.status!=='saved')diskSaved++;e.status='saved';e.error=null;e.retryAt=0;e.refresh=false;e.changeReason=null;e.localPreviouslySaved=false;e.localDetectedRewrite=false;if(item.basename)e.basename=item.basename;if(item.contentHash)e.contentHash=item.contentHash;if(!e.savedAt)e.savedAt=this.now();}}
       else if(item.cacheBacked){this.cachedIds.add(item.id);cacheOnly++;}
-      else indexOnly++;
+      else {
+        indexOnly++;
+        if(item.indexStatus==='saved' && before.status==='saved' && !e.refresh && !item.incompleteSearch){
+          e.localPreviouslySaved=true;e.status='pending';e.retryAt=0;
+        }
+      }
     }
     this.job.phase=null;if(diskSaved || indexOnly || cacheOnly)this.event(`Local recovery: ${diskSaved} existing transcript files credited as already saved; ${indexOnly} index-only links retained; ${cacheOnly} cache-only bodies available for local rewrite.`);
     await this.save();await this.io.index?.(this.job);
@@ -80,7 +132,7 @@ export class Engine {
       if(kind==='asset' && assetsMustYield(this.job,this.now()))throw new YieldAttachments('Attachment wait yielded to queued chat updates.');
       a.state=decision.state;a.reason=decision.reason;a.waitUntil=decision.until;this.job.message=decision.reason;this.io.changed?.(this.job);
       if(decision.attention)throw new Paused(decision.reason);if(decision.probeRequired)return false;
-      if(!decision.until){recordAction(this.job,kind,this.now());if(decision.gentle)a.probe=true;await this.save();return true;}
+      if(!decision.until){recordAction(this.job,kind,this.now());if(decision.gentle)a.probe=true;if(kind==='navigation')await this.save();return true;}
       await this.wait(Math.min(decision.until,this.now()+5000),decision.reason);
     }
   }
@@ -102,8 +154,8 @@ export class Engine {
   }
   async process(entry) {
     const requestedUpdateTime=entry.update_time;
-    this.job.message=`Preparing: ${entry.title}`;await this.save();const key=`${this.job.scope.key}:${entry.id}`;let cached=entry.localDetectedRewrite&&!entry.refresh&&this.io.diskRead?await this.io.diskRead(entry.id):await this.io.cacheGet(key), data,usedLocal=false;
-    if(!cached && this.io.diskRead){cached=await this.io.diskRead(entry.id);if(cached){entry.basename=cached.basename;await this.io.cachePut(key,cached);this.cachedIds.add(entry.id);}}
+    this.job.message=`Preparing: ${entry.title}`;this.io.changed?.(this.job);const key=`${this.job.scope.key}:${entry.id}`;let cached=entry.localDetectedRewrite&&!entry.refresh&&this.io.diskRead?await this.io.diskRead(entry.id):await this.io.cacheGet(key), data,usedLocal=false;
+    if(!cached && !entry.localConflict && this.io.diskRead){cached=await this.io.diskRead(entry.id);if(cached){entry.basename=cached.basename;await this.io.cachePut(key,cached);this.cachedIds.add(entry.id);}}
     if(cached?.data && !entry.contentHash)entry.contentHash=cached.hash || await this.io.hash(cached.data);
     if(cached?.data && !entry.refresh && !entry.localDetectedRewrite && !entry.localPreviouslySaved && epoch(cached.data.update_time)<epoch(entry.update_time) && epoch(entry.checkedUpdateTime)<epoch(entry.update_time))cached=null;
     // Recovery must not fall back to an older body after reconciliation kept
@@ -153,32 +205,91 @@ export class Engine {
     if(epoch(data.update_time)>epoch(entry.update_time))entry.update_time=data.update_time;
     const classification=classifyConversation(data,entry);entry.chatKind=classification.kind;entry.chatKindEvidence=classification.evidence;
     await this.io.cachePut(key,{data,at:this.now(),hash:contentHash,passive:false});this.cachedIds.add(entry.id);entry.refresh=false;await this.save();
-    const basename=entry.basename || `${safeName(data.title || entry.title,65)}_${entry.id}`;
-    await this.io.write(`json/${basename}.json`,JSON.stringify(data,null,2));await this.io.write(`markdown/${basename}.md`,markdown(data,entry.id));
+    // An explicitly retried conflict saves beside a changed local original.
+    const basename=entry.localConflict?`Recovered_${entry.id}_${contentHash.slice(0,12)}`:
+      entry.basename || `${safeName(data.title || entry.title,65)}_${entry.id}`;
+    const handle=await this.io.write(`json/${basename}.json`,JSON.stringify(data,null,2));await this.io.write(`markdown/${basename}.md`,markdown(data,entry.id));
     // Attachment retrieval is deliberately a later network phase. Finish chat
     // discovery/transcript backup first so attachment waits cannot stall it.
     if(this.job.options.attachments!==false && !entry.attachmentScannedAt)entry.attachmentPending=true;
-    entry.basename=basename;entry.status='saved';entry.savedAt=this.now();entry.error=null;entry.retryAt=0;entry.refresh=false;entry.localDetectedRewrite=false;entry.localPreviouslySaved=false;entry.recoveryDeferredLogged=false;entry.changeReason=null;
+    entry.localConflict=false;entry.basename=basename;entry.status='saved';entry.savedAt=this.now();entry.error=null;entry.retryAt=0;entry.refresh=false;entry.localDetectedRewrite=false;entry.localPreviouslySaved=false;entry.recoveryDeferredLogged=false;entry.changeReason=null;
+    this.io.transcriptWritten?.(entry,handle);
     this.job.recentDone.push(this.now());this.job.recentDone=this.job.recentDone.slice(-30);this.job.phase=null;this.event(`${usedLocal?'Recovered/wrote local backup':'Downloaded'}: ${entry.title}`);await this.save();await this.io.report(this.job);
   }
+  // Keep only the extracted routes between slices of the same revision.
+  // No chat bodies or signed URLs enter a job checkpoint from this cache.
+  attachmentSlices=new Map();
+  sliceItems=0;
+  forgetSlice(entry){
+    const row=this.attachmentSlices.get(entry);
+    if(row){this.sliceItems-=row.assets.length;this.attachmentSlices.delete(entry);}
+  }
+  async attachmentSlice(entry){
+    const key=this.job.scope.key+':'+entry.id;
+    const revision=[key,entry.contentHash,entry.observedBodyHash,entry.nativeWriteRevision,
+      entry.update_time,entry.savedAt,this.job.attachmentRepairGeneration].join('/');
+    const prior=this.attachmentSlices.get(entry);
+    this.forgetSlice(entry);
+    if(prior && prior.revision===revision && prior.expires>this.now()){
+      this.attachmentSlices.set(entry,prior);
+      this.sliceItems+=prior.assets.length;
+      return prior.assets;
+    }
+    let cached=await this.io.cacheGet(key);
+    if(!cached?.data && this.io.diskRead)cached=await this.io.diskRead(entry.id);
+    if(!cached?.data)return null;
+    const assets=extractAttachments(cached.data);
+    observeChatFiles(this.job,entry.id,assets,this.now());
+    if(assets.length && assets.length<=16384){
+      while(this.attachmentSlices.size>=512 || this.sliceItems+assets.length>16384){
+        this.forgetSlice(this.attachmentSlices.keys().next().value);
+      }
+      const expires=assets.some(f=>f.urls?.length)?this.now()+120000:Infinity;
+      this.attachmentSlices.set(entry,{assets,revision,expires});
+      this.sliceItems+=assets.length;
+    }
+    return assets;
+  }
   async processAttachments(entry) {
+    let saveImmediately=false;
     this.attachmentTurnSaved=false;const savedBefore=new Set((entry.attachments || []).filter(f=>f.status==='saved').map(f=>`${f.id}:${f.path}:${f.sha256}`));
     entry.attachmentStateRevision=ATTACHMENT_STATE_REVISION;
-    const key=`${this.job.scope.key}:${entry.id}`;let cached=await this.io.cacheGet(key);if(!cached?.data && this.io.diskRead)cached=await this.io.diskRead(entry.id);
-    if(!cached?.data){entry.attachmentPending=false;entry.attachmentScannedAt=this.now();await this.save();return;}
-    const eligible=extractAttachments(cached.data);observeChatFiles(this.job,entry.id,eligible,this.now());
-    if(!eligible.length){entry.attachmentPending=false;entry.attachmentRetryAt=0;entry.attachmentScannedAt=this.now();await this.save();await this.io.report(this.job);return;}
-    this.job.phase='attachments';this.job.message=`Retrieving ${eligible.length} eligible attachment${eligible.length===1?'':'s'}: ${entry.title}`;await this.save();
+    const eligible=await this.attachmentSlice(entry);
+    if(!eligible){entry.attachmentPending=false;entry.attachmentScannedAt=this.now();await this.save();return;}
+    if(!eligible.length){entry.attachmentPending=false;entry.attachmentRetryAt=0;entry.attachmentScannedAt=this.now();await this.saveLocalProgress();return;}
+    this.job.phase='attachments';this.job.message=`Retrieving ${eligible.length} eligible attachment${eligible.length===1?'':'s'}: ${entry.title}`;this.io.changed?.(this.job);
     try {
       const urgent=()=>assetsMustYield(this.job,this.now());
-      const attachments=await this.io.attachments(entry,cached.data,entry.basename || entry.id,async()=>{await this.observe();if(urgent())throw new YieldAttachments('Attachment work yielded to queued chat updates.');if(await this.paceRequest('asset')===false)throw new Paused('A read check is required before attachment recovery.');if(urgent())throw new YieldAttachments('Attachment work yielded to queued chat updates.');},{maxTransfers:1,maxItems:25});
-      if(attachments.length)entry.attachments=attachments;this.attachmentTurnSaved=attachments.some(f=>f.status==='saved'&&!savedBefore.has(`${f.id}:${f.path}:${f.sha256}`));entry.attachmentStateRevision=ATTACHMENT_STATE_REVISION;const retryable=attachments.filter(a=>a.status==='rate-limited' || a.status==='deferred');entry.attachmentPending=retryable.length>0;entry.attachmentRetryAt=entry.attachmentPending?this.now()+(attachments.some(a=>a.batchPending)?0:attachments.some(a=>a.yielded)?60000:attachments.some(a=>a.status==='rate-limited')?120000:6*3600000):0;entry.attachmentScannedAt=this.now();
-      if(attachments.length){const local=attachments.filter(a=>a.status==='saved' && a.source!=='network').length,network=attachments.filter(a=>a.status==='saved' && a.source==='network').length,unavailable=attachments.filter(a=>['unavailable','permission-unavailable'].includes(a.status)).length,large=attachments.filter(a=>a.status==='skipped-too-large').length,deferred=retryable.length;if(network){const before=this.job.pace.tier || 0;for(let i=0;i<network;i++){succeeded(this.job.pace,this.now());recordSuccess(this.job,this.now());}if((this.job.pace.tier || 0)<before)this.event(`Successful attachment reads stepped pacing down to tier ${this.job.pace.tier}.`);}this.event(`Attachment pass: ${entry.title} — ${local} local, ${network} downloaded, ${unavailable} unavailable${large?`, ${large} too large`:''}${deferred?`, ${deferred} retryable`:''}.`);}else this.event(`Attachment pass: ${entry.title} — no eligible files.`);
-    } catch(e){if(e instanceof Paused || localStorageFailure(e))throw e;entry.attachmentPending=true;entry.attachmentRetryAt=this.now()+6*3600000;entry.attachmentScannedAt=this.now();this.event(`Attachment pass transiently deferred: ${entry.title} — ${e.message || e}`);}
-    entry.attachmentLastTurnAt=this.now();this.job.phase=null;await this.save();await this.io.report(this.job);
+      const beforeRequest=async()=>{
+        await this.observe();
+        if(urgent())throw new YieldAttachments('Attachment work yielded to queued chat updates.');
+        if(await this.paceRequest('asset')===false)throw new Paused('A read check is required before attachment recovery.');
+        if(urgent())throw new YieldAttachments('Attachment work yielded to queued chat updates.');
+        saveImmediately=true;
+      };
+      const attachments=await this.io.attachments(entry,null,entry.basename || entry.id,beforeRequest,
+        {maxTransfers:1,maxItems:25,assets:eligible.map(asset=>({...asset}))});
+      if(attachments.length)replaceAttachmentReferences(this.job,entry,attachments);
+      this.attachmentTurnSaved=attachments.some(f=>f.status==='saved'&&!savedBefore.has(`${f.id}:${f.path}:${f.sha256}`));
+      entry.attachmentStateRevision=ATTACHMENT_STATE_REVISION;
+      const retryable=attachments.filter(a=>a.status==='rate-limited' || a.status==='deferred');
+      entry.attachmentPending=retryable.length>0;
+      if(!retryable.some(a=>a.batchPending))this.forgetSlice(entry);
+      const now=this.now();
+      entry.attachmentRetryAt=retryable.reduce((next,a)=>{
+        if(a.batchPending)return now;
+        const due=a.retryAt>now?a.retryAt:now+(a.yielded?60000:a.status==='rate-limited'?120000:6*3600000);
+        return Math.min(next,due);
+      },retryable.length?Infinity:0);
+      entry.attachmentScannedAt=now;
+      if(attachments.length){const network=attachments.filter(a=>a.status==='saved' && a.source==='network'&&!savedBefore.has(`${a.id}:${a.path}:${a.sha256}`)).length,local=attachments.filter(a=>a.status==='saved').length-network,unavailable=attachments.filter(a=>['unavailable','permission-unavailable'].includes(a.status)).length,large=attachments.filter(a=>a.status==='skipped-too-large').length,deferred=retryable.length;if(network){const before=this.job.pace.tier || 0;for(let i=0;i<network;i++){succeeded(this.job.pace,this.now());recordSuccess(this.job,this.now());}if((this.job.pace.tier || 0)<before)this.event(`Successful attachment reads stepped pacing down to tier ${this.job.pace.tier}.`);}this.event(`Attachment pass: ${entry.title} — ${local} local, ${network} downloaded, ${unavailable} unavailable${large?`, ${large} too large`:''}${deferred?`, ${deferred} retryable`:''}.`);}else this.event(`Attachment pass: ${entry.title} — no eligible files.`);
+    } catch(e){if(e instanceof Paused || localStorageFailure(e))throw e;this.forgetSlice(entry);saveImmediately=true;entry.attachmentPending=true;entry.attachmentRetryAt=this.now()+6*3600000;entry.attachmentScannedAt=this.now();this.event(`Attachment pass transiently deferred: ${entry.title} — ${e.message || e}`);}
+    entry.attachmentLastTurnAt=this.now();this.job.phase=null;
+    if(saveImmediately){await this.save();await this.io.report(this.job);}
+    else await this.saveLocalProgress();
   }
   async discover(source) {
-    this.job.message=`Discovering ${source.title || source.key} chats…`;await this.save();
+    this.job.message=`Discovering ${source.title || source.key} chats…`;this.io.changed?.(this.job);
     try {const data=await this.request(sourcePath(source));ingestPage(this.job,source,data);source.error=null;source.lastPageAt=this.now();await this.save();await this.io.index?.(this.job);}
     catch (error) {if (error instanceof Paused || localStorageFailure(error) || !(error instanceof RequestError) && !/discovery|Discovery|page|cursor|List ended|list format|identifier/i.test(error.message)) throw error;source.error=error.message;source.failures=(source.failures || 0)+1;source.retryAt=this.now()+60000*source.failures;this.event(`Discovery deferred (${source.title || source.key}): ${error.message}`);await this.save();}
   }
@@ -196,7 +307,8 @@ export class Engine {
       s.nextCheckAt=this.now()+(successful?s.effectiveRecentIntervalMs:Math.max(60000,s.recentIntervalMs || 300000));this.job.phase=null;await this.save();await this.io.index?.(this.job);
   }
   async run() {
-    this.stopped=false;this.libraryChecked=new Set();this.job.status='running';this.job.started=true;this.job.version=VERSION;await this.save();
+    this.stopped=false;this.fileQueue=new LibraryQueue(this.job);this.verification=null;
+    this.job.status='running';this.job.started=true;this.job.version=VERSION;await this.save();
     try {
       await this.reconcileInventory(await this.io.inventory?.(this.job.scope) || []);await this.observe();
       this.job.discoveryAudit ||= {round:0,baseline:Object.keys(this.job.entries).length,stable:false};schedulerState(this.job,this.now());
@@ -208,9 +320,10 @@ export class Engine {
         const source=this.job.sources.filter(s=>!s.done && !s.error).sort((a,b)=>(a.lastPageAt || 0)-(b.lastPageAt || 0))[0],localReady=ready && this.cachedIds.has(ready.id) && !ready.refresh;
         const repair=this.job.options.verify!==false?this.job.sources.find(s=>s.error&&(s.failures || 0)<=2&&(s.retryAt || 0)<=this.now()):null;
         const attachment=!indexOnly&&this.job.options.attachments!==false?Object.values(this.job.entries).filter(e=>e.status==='saved'&&(!e.attachmentScannedAt||e.attachmentPending)&&(e.attachmentRetryAt || 0)<=this.now()).sort((a,b)=>(a.attachmentLastTurnAt || 0)-(b.attachmentLastTurnAt || 0)||calendarTime(a)-calendarTime(b))[0]:null;
-        const verifyKey=f=>`${f.path}:${f.size}:${f.sha256 || ''}`;
-        const verify=!indexOnly&&this.io.libraryList&&this.job.options.library&&this.io.libraryVerify?fileReferences(this.job).find(f=>f.status==='saved'&&f.path&&!this.libraryChecked.has(verifyKey(f))):null;
-        const library=!indexOnly&&this.io.libraryList&&this.job.options.library?libraryWork(this.job,this.now()):null;
+        const filesEnabled=!indexOnly && this.io.libraryList && this.job.options.library;
+        if(filesEnabled && this.io.libraryVerify && !this.verification)this.verification=new VerificationQueue(createFileLookup(this.job));
+        const verify=filesEnabled && this.verification?.remaining ? this.verification : null;
+        const library=filesEnabled?libraryWork(this.job,this.now(),this.fileQueue):null;
         let recent=null;
         if(watchCheckDue(this.job,this.now())){
           const plan=decide(this.job,[],'discovery',this.now());
@@ -236,8 +349,17 @@ export class Engine {
           else if(decision.lane==='library')await processLibrary(this,library);
           else if(decision.lane==='recent')await this.checkRecentChats();
           else if(decision.lane==='verify'){
-            this.libraryChecked.add(verifyKey(verify));
-            if(!await this.io.libraryVerify(verify)){verify.status=verify.historical?'unavailable':'pending';verify.path=null;verify.retryAt=0;this.event(`Library saved copy needs repair: ${verify.name}.`,'warn','library');await this.save();}
+            const started=this.now();
+            let repaired=0;
+            for(let i=0;i<16 && verify.remaining;i++){
+              repaired+=await verify.turn(this.job,createFileLookup(this.job),this.io.libraryVerify,()=>this.holdPoint());
+              if(this.now()-started>=32)break;
+            }
+            if(repaired){
+              this.fileQueue.invalidate();
+              this.event(`Local validation found ${repaired} file references needing repair.`,'warn','library');
+              await this.save();
+            }
           }
           if(decision.lane!=='library')finishWork(this.job,decision.lane,{savedFile:decision.lane==='attachment'&&this.attachmentTurnSaved,urgent:urgentReady===ready&&!!ready,local:!!localReady,now:this.now()});
           if((this.job.workScheduler?.completed || 0)%10===0){await this.holdPoint();await this.io.maintenance?.();}
@@ -245,7 +367,11 @@ export class Engine {
         }
         if(await this.io.maintenance?.())continue;
         const fileLookup=createFileLookup(this.job);
-        const libraryWaits=!indexOnly&&this.job.options.library?[...fileReferences(this.job).filter(f=>!f.historical&&!f.external&&!f.parked&&['pending','deferred'].includes(f.status)&&(f.attempts || 0)<2&&!sharedFileBudget(this.job,f,fileLookup).parked&&(f.sourceKind!=='chat'||this.job.options.attachments!==false)).map(f=>f.retryAt),...(this.job.library?.sources || []).filter(s=>s.error&&s.failures<3).map(s=>s.retryAt)]:[];
+        const libraryWaits=filesEnabled?[
+          ...queueFiles(this.job).filter(f=>fileCanRun(f) && (f.sourceKind!=='chat'||this.job.options.attachments!==false))
+            .map(f=>{const budget=sharedFileBudget(this.job,f,fileLookup);return budget.parked?0:Math.max(f.retryAt || 0,budget.retryAt);}),
+          ...(this.job.library?.sources || []).filter(s=>s.error && s.failures<3).map(s=>s.retryAt)
+        ]:[];
         const waits=[...(indexOnly?[]:pending.map(e=>e.retryAt)),...(this.job.options.verify!==false?this.job.sources.filter(s=>s.error&&(s.failures || 0)<=2).map(s=>s.retryAt):[]),...libraryWaits].filter(t=>t>this.now());if (waits.length) {await this.wait(Math.min(...waits),'Waiting to revisit unresolved work after a quiet period…');continue;}
         const audit=this.job.discoveryAudit;
         if(this.job.options.verify!==false && this.job.sources.length && !this.job.sources.some(s=>s.error || !s.done) && !audit.stable){audit.stable=true;audit.verifiedAt=this.now();audit.round=0;this.event('Discovery traversal completed cleanly; skipped the old redundant full-list verification loop.');await this.save();}
@@ -264,6 +390,9 @@ export class Engine {
       this.event(this.job.message);
       this.io.changed?.(this.job);
       await this.save();
+    } finally {
+      this.attachmentSlices.clear();
+      this.sliceItems=0;
     }
     this.io.changed?.(this.job);
   }

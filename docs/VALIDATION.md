@@ -1,4 +1,12 @@
-# Validation for 2.4.27
+# Validation for 2.4.28
+
+The Node regression suite covers repeated restore, changed timestamps and hashes, scope isolation, linked cooldowns, source history, catalog-only recovery, renamed files and bounded attachment passes. A read-only local archive replay tested the exporter’s normal decision code with outgoing requests intercepted. Saved native Library rows were requeued with their path and hash removed, then resolved from the saved file catalog. Controlled failures tested retry limits and reopening.
+
+In isolated Microsoft Edge, synthetic data covered double Start, Hold, Resume, Stop, repeated Rescan, reopening, audit cancellation, check depth, changed files, JSON export and queue filters. A 10,000-row Library exercised paging and narrow layouts. A separate full audit used local read-only file snapshots. The verified path count can differ from the number of references, and files without recorded hashes remain unverified.
+
+These checks do not establish availability of remote files, uninterrupted operation of a live signed-in account or a new end-to-end Viewer import. Existing catalog schemas are retained.
+
+## Validation for 2.4.27
 
 All 273 Node tests passed, including checks for coalesced writes, recovery after quota errors, switching accounts, folder permissions, incomplete indexes and retained files without a native ID.
 

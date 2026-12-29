@@ -1,5 +1,20 @@
 // Persist repair decisions independently of the transcript/discovery state.
 export const ATTACHMENT_STATE_REVISION = 1;
+// A batch boundary must not turn an already terminal result into ready work.
+// Transient failures keep their own retry time while the cursor advances.
+export function carryAttachment(asset,prior,{yielded=false,batchPending=true,error=null}={}){
+  if(prior && (!asset.remoteSha256 || asset.remoteSha256===(prior.remoteSha256 || prior.sha256)) &&
+    (asset.size==null || prior.size==null || Number(asset.size)===Number(prior.size) || Number(asset.size)===Number(prior.chatReportedSize) || asset.remoteSha256 && asset.remoteSha256===prior.sha256)){
+    if(prior.status==='saved' || prior.parked || prior.localWriteSkipped ||
+      ['unavailable','permission-unavailable','manual','skipped-too-large','rate-limited'].includes(prior.status) ||
+      prior.status==='deferred' && !prior.batchPending && !prior.localPending && !prior.yielded){
+      return prior.batchPending?{...prior,batchPending:false}:prior;
+    }
+  }
+  return {name:asset.name,id:asset.id,...(asset.attachmentKey?{attachmentKey:asset.attachmentKey}:{}),
+    ...(asset.remoteSha256?{remoteSha256:asset.remoteSha256}:{}),status:'deferred',size:asset.size ?? null,error,
+    autoRetry:true,yielded,batchPending};
+}
 export function repairAttachmentEntry(entry, force=false) {
   if(!force && entry.attachmentStateRevision>=ATTACHMENT_STATE_REVISION)return false;
   let work=false;
