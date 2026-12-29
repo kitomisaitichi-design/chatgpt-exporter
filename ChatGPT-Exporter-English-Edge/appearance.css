@@ -48,6 +48,9 @@ small,.stat small,.timing,.activity-note,.library-footnote,footer,.library-pagin
 .workspace{gap:24px;align-items:start}.main-column,.side-column{gap:24px;align-content:start}
 .panel{padding:26px;border-color:var(--line);background:var(--panel);border-radius:var(--radius);box-shadow:0 12px 32px #0000000c}
 .section-title{margin-bottom:20px}.status-message{border-color:var(--line);background:var(--input);padding:18px;border-radius:13px}
+#viewer-warning:not([hidden]){display:flex;flex-wrap:wrap;align-items:center;justify-content:space-between;gap:12px;margin-top:12px;padding:12px 16px;background:var(--warning-bg);color:var(--amber);border:1px solid var(--amber);border-radius:12px}
+#viewer-warning span{flex:1 1 260px}
+#viewer-refresh{min-height:36px;padding:8px 12px;font-size:13px;white-space:normal}
 #message,.watch-status,#work-reason,.awareness p,.operating-note p,.attachment-summary p{color:var(--muted)}
 .status-dot{background:var(--soft);box-shadow:0 0 0 4px color-mix(in srgb,var(--soft) 15%,transparent)}
 .status-dot[data-tone=positive]{background:var(--success);box-shadow:0 0 0 4px color-mix(in srgb,var(--success) 15%,transparent)}

@@ -1,6 +1,12 @@
 # Complete feature guide
 
-Exporter 2.4.26 · [Install and quick start](../README.md#install-in-edge) · [Every version](HISTORY.md) · [Appearance](APPEARANCE.md) · [Validation](VALIDATION.md)
+Exporter 2.4.27 · [Install and quick start](../README.md#install-in-edge) · [Every version](HISTORY.md) · [Appearance](APPEARANCE.md) · [Validation](VALIDATION.md)
+
+### Recovering Viewer metadata
+
+When **Viewer metadata is out of date** appears, let the backup continue. The exporter builds `viewer-handoff.json` in the background from the saved conversation and Library indexes. It combines frequent changes and keeps the previous copy until a replacement is ready. During a run, a failed attempt waits for the run to finish or for a manual refresh. There is no timed retry loop. Reopening a finished backup checks for missing or older metadata if Edge still grants folder access.
+
+Open **Activity** to see which operation failed. Once the problem clears, click **Refresh Viewer metadata** in **Backup overview**. Refresh reads local indexes without fetching chats again. A pause naming a transcript, required index or checkpoint still needs attention. Check folder access, disk space and browser storage, then resume in the same profile.
 
 Automatic new-account setup: explicit Connect first searches existing archives. If a complete permitted search finds no match, it prepares `chatgpt-backup-<account key>` inside a remembered writable backup location, preserving other accounts. It reuses an empty interrupted setup, rejects occupied unverified names and never creates after ambiguous results, incomplete searches or lost access. Automatic/background reconnects keep creation disabled. Explicit Connect can renew one saved prompt-state grant before waiting for the network; a refusal never triggers another prompt or a folder picker. First-ever setup still requires a location grant.
 

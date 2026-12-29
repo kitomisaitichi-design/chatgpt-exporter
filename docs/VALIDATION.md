@@ -1,3 +1,11 @@
+# Validation for 2.4.27
+
+All 273 Node tests passed, including checks for coalesced writes, recovery after quota errors, switching accounts, folder permissions, incomplete indexes and retained files without a native ID.
+
+In isolated Microsoft Edge with synthetic conversations, an intentionally blocked Viewer write stayed open while all three transcripts and the portable checkpoint finished. A forced Viewer quota failure retained the previous copy. Reopening the dashboard rebuilt the handoff. A forced transcript failure paused before crediting the file and resumed from cache. The Viewer metadata reader resolved all six JSON and Markdown paths using each supported index separately and together.
+
+These checks used a temporary browser profile and synthetic network responses. They do not measure a live account or a full Viewer UI import.
+
 # Validation for 2.4.24
 
 262 Node regressions pass, including new-account setup under a permitted shared/foreign backup location, no-grant behavior, background creation disabled, occupied-name preservation, empty interrupted setup reuse, no creation on ambiguity/limits/permission faults, valid scope checks, existing-match priority and one saved-grant renewal respecting refusal.

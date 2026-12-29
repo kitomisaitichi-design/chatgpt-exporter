@@ -9,7 +9,8 @@ import {libraryState,queueLibraryScan,libraryIndex,libraryPath,libraryCandidates
 import {ARCHIVE_FILE_LIMIT,archivePriority,downloadLimit,isArchiveName,refreshArchiveEligibility} from './archive-downloads.mjs';
 import {CatalogWriter} from './catalog-writer.mjs';
 import {LogPanel,appendEvent} from './logs.mjs';
-import {conversationFiles,libraryFileMap,viewerHandoff,catalogHTML} from './interop.mjs';
+import {conversationFiles,libraryFileMap,catalogHTML} from './interop.mjs';
+import {ViewerHandoffWriter} from './viewer-handoff.mjs';
 import * as db from './storage.mjs';
 import {VERSION,newJob,mergeEntry,counts,validId,markdown,conversationValid,extractAttachments,ATTACHMENT_MAX_BYTES,conversationTime,epoch,limited,WEEKLY_BROKEN_MS,attachmentError,safeName,attachmentCandidates} from './core.mjs';
 import {recordLimit} from './awareness.mjs';
@@ -41,6 +42,9 @@ const hashData=data=>digest(JSON.stringify(data));
 const revisionHash=data=>digest(conversationRevisionText(data));
 function error(e) {notice=e.message || String(e);$('message').textContent=notice;}
 function paint() {
+  const stale=handoff.target?.job===job && handoff.target?.error;
+  $('viewer-warning').hidden=!stale;
+  $('viewer-refresh').disabled=!stale || handoff.busy || connecting || detecting || installBusy || !canEdit;
   const {c,unavailable,unverified,deferred,queued,provenance}=getDashboardStats(job);$('saved').textContent=c.saved;$('found').textContent=c.total;$('failed').textContent=c.failed+c.discovery-(job?.sources?.filter(s=>!s.done && !s.error).length || 0);$('changed').textContent=c.changed;$('attachments-count').textContent=c.attachments;
   $('attachment-status').textContent=`Attachment backup: ${c.attachments} verified · ${unavailable} unavailable · ${unverified} awaiting validation · ${deferred} deferred${queued?` · ${queued} chats awaiting an attachment pass`:''}. Counts are attachment references across chats.`;
   $('state').textContent=job?.status || 'Ready';if (notice || job) $('message').textContent=notice || job.message;$('bar').max=Math.max(1,c.total);$('bar').value=c.saved;
@@ -185,6 +189,7 @@ function migrateLoadedJob(j){
 async function connect(expectedKey=null) {
   $('message').textContent='Connecting to your signed-in ChatGPT session…';await ensureTab();const result=await readyBridge(),nextScope={...result.scope,key:await digest(JSON.stringify([result.scope.user,result.scope.account || null]))};
   if (expectedKey && nextScope.key!==expectedKey) throw new Paused('The account or workspace changed. Automatic resume stopped; reconnect to the original workspace.');
+  handoff.reset();
   if(scope)await rememberBackupFolders(db,scope.key,[backupInput,folder,...locations.filter(x=>x.role==='backup').map(x=>x.handle)]);
   await resetLocalIndex();scope=nextScope;connected=true;await db.put('meta','lastScope',scope);job=await db.get('jobs',scope.key) || null;if(migrateLoadedJob(job))await db.put('jobs',scope.key,job);folder=await db.get('meta',`folder:${scope.key}`) || null;attachmentLibrary=await db.get('meta',`attachmentLibrary:${scope.key}`) || null;root=null;rootDetection=null;backupInput=await db.get('meta',`backupInput:${scope.key}`) || null;locations=await db.get('meta',`localLocations:${scope.key}`) || [];localAttachmentIndex=null;diskFiles=null;diskIndexEntries=null;sensed.at=0;notice='';localSummary='Looking for this account’s backup in previously granted folders…';applyJobOptionsToUI();update();
   beginDetection();try{
@@ -192,6 +197,7 @@ async function connect(expectedKey=null) {
     folder=found.folder;
     if(folder){backupInput=found.input || null;await db.put('meta',`folder:${scope.key}`,folder);await db.put('meta',`backupInput:${scope.key}`,backupInput);await rememberLocation(backupInput,'backup');await rememberLocation(folder,'backup');
       localSummary=(found.status==='created'?'Prepared this account’s own backup folder: ':'Restored this account’s backup: ')+found.resolved.path;if(!job||found.recovered)await detectLocalState();
+      if(!running)checkViewerSnapshot();
     }else{localSummary=found.status==='permission-needed'?'A remembered folder needs access again. Reconnect its saved folder access; no need to find a new location.':found.status==='ambiguous'?'Several backups match this account. Choose the one to use; account data stays separate.':found.status==='folder-conflict'?'The account folder name is already used by unverified files. Existing files were preserved; select another backup location.':found.status==='scan-limited'?'Automatic search reached its folder limit. Choose the closest shared backup parent to continue.':'No accessible backup location has been granted to this extension yet. Allow a standard location once; later account folders are found or prepared automatically.';notice=localSummary;}
   }finally{endDetection();}
   update();if(!job)$('message').textContent='Connected. '+localSummary;
@@ -220,10 +226,13 @@ async function detectLocalState({applyOptions=true}={}){
   }finally{endDetection();}
 }
 
-async function write(path,content) {
+async function write(path,content,destination=root,current=null) {
   let stream,timedOut=false,timer,stage='directory';
-  const task=(async()=>{if(!root)await folderReady();let directory=root;const parts=path.split('/');for(const part of parts.slice(0,-1))directory=await directory.getDirectoryHandle(part,{create:true});stage='file';const handle=await directory.getFileHandle(parts.at(-1),{create:true});stream=await handle.createWritable();if(timedOut){void stream.abort().catch(()=>{});return;}await stream.write(content);if(timedOut){void stream.abort().catch(()=>{});return;}await stream.close();})();
-  try{await Promise.race([task,new Promise((_,reject)=>{timer=setTimeout(()=>{timedOut=true;void stream?.abort().catch(()=>{});const e=new Error(`File write timed out after 90 seconds: ${path}`);e.name='FileTimeoutError';reject(e);},90000);})]);}catch(e){timedOut=true;void stream?.abort().catch(()=>{});throw Object.assign(localStorageError(e,'backup write',path),{stage});}finally{clearTimeout(timer);}
+  const task=(async()=>{if(!destination)await folderReady();let directory=destination || root;const parts=path.split('/');for(const part of parts.slice(0,-1))directory=await directory.getDirectoryHandle(part,{create:true});stage='file';const handle=await directory.getFileHandle(parts.at(-1),{create:true});stream=await handle.createWritable();if(timedOut){void stream.abort().catch(()=>{});return;}await stream.write(content);
+    if(timedOut || (current && !current())){await stream.abort().catch(()=>{});return false;}
+    await stream.close();
+  })();
+  try{return await Promise.race([task,new Promise((_,reject)=>{timer=setTimeout(()=>{timedOut=true;void stream?.abort().catch(()=>{});const e=new Error(`File write timed out after 90 seconds: ${path}`);e.name='FileTimeoutError';reject(e);},90000);})]);}catch(e){timedOut=true;void stream?.abort().catch(()=>{});throw Object.assign(localStorageError(e,'backup write',path),{stage});}finally{clearTimeout(timer);}
 }
 function reportData(j) {
   return {exporter:`English Autopilot ${VERSION}`,generated_at:new Date().toISOString(),scope:j.scope,status:j.status,message:j.message,counts:counts(j),schedule:j.schedule || null,pacing:{delay_ms:j.pace.delay,tier:j.pace.tier || 0,cooldown_until:j.pace.until,last_limit:j.pace.lastLimit,strikes:j.pace.strikes,regimes:j.pace.regimes || [],native_requests_observed:j.awareness?.native?.length || 0,exporter_actions_observed:j.awareness?.actions?.length || 0},recent_responses:j.responses || [],awareness:j.awareness?{state:j.awareness.state,reason:j.awareness.reason,pressure:j.awareness.pressure}:null,discoveryAudit:j.discoveryAudit,discoveryUncertain:!!j.discoveryUncertain,discovery:j.sources.map(({seenPages,uniqueIds,...s})=>({...s,uniqueCount:uniqueIds?.length || 0})),conversations:Object.values(j.entries),note:'Complete means all discovered conversations were saved and enabled discovery sources reached their end. v2.3.4 records content fingerprints and overwrites the same transcript files when a changed body is observed or a newer server update is retrieved. Eligible attachment files are matched against permitted local folders first; only missing files attempt a current/observed ChatGPT route. Hard unavailable attachments are not auto-retried. Hard chat 400/404/410/412/422 results are parked for 7 days unless a newer server update appears. User interaction in ChatGPT yields network work for 6 minutes when enabled.'};
@@ -251,12 +260,39 @@ async function diskInventory() {
 }
 async function diskRead(id) {await diskInventory();const found=diskFiles.get(id);if(!found)return null;try{const result=await readDetectedTranscript(found);return result?{...result,hash:await hashData(result.data),passive:false}:null;}catch(e){if(['NotFoundError','TypeMismatchError'].includes(e.name)||e instanceof SyntaxError)return null;throw e;}}
 
-async function index(j) {const data=indexData(j);await write('conversation-index.json',JSON.stringify(data,null,2));await write('viewer-handoff.json',JSON.stringify(viewerHandoff(j,data),null,2));}
+const handoff=new ViewerHandoffWriter({
+  write,
+  changed(target){
+    if(target.job!==job)return;
+    const error=target.error?.cause || target.error;
+    const message=error
+      ? 'Viewer metadata is stale (viewer-handoff.json). '+error.name+' — '+error.message
+      : 'Viewer metadata refreshed (viewer-handoff.json).';
+    appendEvent(job,message,Date.now(),error?'warn':'info','system');
+    update();
+  }
+});
+function checkViewerSnapshot(){
+  if(folder && ['complete','incomplete','indexed','watching'].includes(job?.status)){
+    handoff.request(job,folder,{idle:true,checkOnly:true});
+  }
+}
+async function index(j,{catalogReady=false}={}) {
+  const data=indexData(j);
+  await write('conversation-index.json',JSON.stringify(data,null,2));
+  if(job===j)handoff.request(j,root,{idle:!running,checkOnly:!catalogReady});
+  return data;
+}
 const catalogWriter=new CatalogWriter(write);
 async function libraryReport(j){await catalogWriter.report(j,root,!running || ['complete','incomplete','indexed','paused','watching'].includes(j.status));}
 let lastEngineReportAt=0,engineReportRoot=null;
 async function engineReport(j){if(root!==engineReportRoot){engineReportRoot=root;lastEngineReportAt=0;}if(j.status==='running'&&Date.now()-lastEngineReportAt<15000)return;await report(j);lastEngineReportAt=Date.now();}
-async function report(j) {await libraryReport(j);await write('export-report.json',JSON.stringify(reportData(j),null,2));await index(j);await write('portable-state.json',JSON.stringify(portableData(j),null,2));}
+async function report(j) {
+  await libraryReport(j);
+  await write('export-report.json',JSON.stringify(reportData(j),null,2));
+  const data=await index(j,{catalogReady:true});
+  await write('portable-state.json',JSON.stringify(portableData(j,data)));
+}
 async function recover(id,expected,isStopped) {const context=await bridge({op:'context'});if (!context.ok || JSON.stringify([context.scope?.user,context.scope?.account])!==JSON.stringify([expected.user,expected.account])) throw new Paused('Account changed before browser recovery. Reconnect to the original account.');const since=Date.now();await chrome.tabs.update(tabId,{url:`https://chatgpt.com/c/${encodeURIComponent(id)}`,active:false});sensed.at=0;for (let i=0;i<40;i++) {if (isStopped()) throw new Paused('Paused by you.');await sleep(1000);let result;try {result=await bridge({op:'peek',id,since,scope:expected});} catch {continue;}if ([401,403,409].includes(result.status)) throw new Paused(result.error || 'Sign in or finish the browser check in the ChatGPT tab.');if (result.status===200 && result.data) {sensed.at=0;return {data:result.data};}if (result.limit && result.limit.at>=since) {sensed.at=0;return {limit:result.limit};}}return null;}
 function addIds() {const text=$('ids').value.trim();if (!text) return;const ids=text.split(/[\s,]+/).filter(Boolean).map(value=> {if (/^https?:/i.test(value)) {try {const u=new URL(value);return ['chatgpt.com','chat.openai.com'].includes(u.hostname) ? u.pathname.match(/\/c\/([a-zA-Z0-9_-]+)/)?.[1] : null;} catch {return null;}}return value;});if (ids.some(id=>!validId(id))) throw new Error('One or more links / IDs are invalid. Use full ChatGPT conversation links or conversation IDs.');for (const id of ids) mergeEntry(job,{id,title:'Added conversation'});$('ids').value='';}
 function decode64(value){const s=atob(value),out=new Uint8Array(s.length);for(let i=0;i<s.length;i++)out[i]=s.charCodeAt(i);return out;}
@@ -395,7 +431,7 @@ async function reconcileLocalAttachments(){
   job.events ||= [];job.events.push({at:Date.now(),message:`Local attachment reconciliation: ${matched} file${matched===1?'':'s'} reused/copied from disk; ${checked-matched} attachment reference${checked-matched===1?'':'s'} not matched locally. Scanned ${inventory.scanned} permitted file${inventory.scanned===1?'':'s'} from ${source}${inventory.truncated?' (scan cap reached)':''}.`});job.events=job.events.slice(-1500);await db.put('jobs',scope.key,job);await report(job);update();return {matched,checked,scanned:inventory.scanned,libraryGranted};
 }
 function resetSourcesForScan(reason='Rescanning lists for new / changed chats…') {job.sources=newJob(scope,{archived:$('archived').checked,projects:$('projects').checked}).sources;job.options.archived=$('archived').checked;job.options.projects=$('projects').checked;job.discoveryAudit={round:0,baseline:Object.keys(job.entries || {}).length,stable:false,lastVerifiedAt:job.discoveryAudit?.verifiedAt || 0};job.discoveryUncertain=false;sensed.at=0;job.status='ready';job.message=reason;job.schedule ||= {};job.schedule.fullScanPending=true;job.schedule.lastScanAttemptAt=Date.now();job.schedule.nextScanAt=Date.now()+(job.schedule.intervalMs || 10800000);}
-function portableData(j){return {schema:'english-autopilot-portable-state/v1',version:VERSION,exported_at:new Date().toISOString(),scope_key:j.scope.key,job:structuredClone(j),index:indexData(j),note:'Portable queue/index/schedule/adaptive-pacing state. Conversation bodies remain in the backup folder/cache and are not duplicated into this state file.'};}
+function portableData(j,data=indexData(j)){return {schema:'english-autopilot-portable-state/v1',version:VERSION,exported_at:new Date().toISOString(),scope_key:j.scope.key,job:j,index:data,note:'Portable queue/index/schedule/adaptive-pacing state. Conversation bodies remain in the backup folder/cache and are not duplicated into this state file.'};}
 async function importPortableObject(obj){
   if(!scope)throw new Paused('Connect to ChatGPT before importing state.');let imported;
   if(obj?.schema==='english-autopilot-portable-state/v1' && obj.job)imported=obj.job;
@@ -403,7 +439,14 @@ async function importPortableObject(obj){
   else throw new Error('This is not a v2.3 portable-state or conversation-index JSON file.');
   if(imported.scope?.key && imported.scope.key!==scope.key || obj.scope_key && obj.scope_key!==scope.key)throw new Error('The imported state belongs to a different ChatGPT account/workspace.');
   imported.scope=scope;migrateLoadedJob(imported);imported.version=VERSION;imported.options={...newJob(scope,{}).options,...imported.options};imported.pace={...newJob(scope,{}).pace,...imported.pace,until:Math.max(0,imported.pace?.until || 0),next:Math.max(0,imported.pace?.next || 0)};imported.schedule={...newJob(scope,imported.options).schedule,...imported.schedule};imported.events=(imported.events || []).slice(-1500);imported.recentDone=(imported.recentDone || []).slice(-30);imported.status=imported.status==='running'?'paused':imported.status || 'ready';imported.message='Portable state imported. Existing files/cache will be reused before any conversation is fetched.';
-  job=imported;await db.put('jobs',scope.key,job);applyJobOptionsToUI();update();if(root){diskFiles=null;await diskInventory();}await index(job).catch(()=>{});
+  handoff.reset();
+  job=imported;await db.put('jobs',scope.key,job);applyJobOptionsToUI();update();
+  if(folder){
+    await folderReady();
+    diskFiles=null;
+    await diskInventory();
+    await index(job);
+  }
 }
 async function start(auto=false,observed=false) {
   if (starting || running || detecting) return;starting=true;update();try{if (!connected || !scope) throw new Paused('Connect to ChatGPT first.');await folderReady(!auto);if(!diskFiles)await detectLocalState({applyOptions:false});
@@ -417,8 +460,18 @@ async function start(auto=false,observed=false) {
   }
   if(!observed && !hasReadyWork(job) && !watchCheckDue(job) && ['complete','incomplete','indexed','watching'].includes(job.status)){if(job.status==='watching')job.status=job.lastRunStatus || 'complete';await db.put('jobs',scope.key,job);update();return;}
   running=true;update();engine=new Engine(job,{save:j=>db.put('jobs',scope.key,j),changed:update,request:async(path,expected,lastLimitSeen)=>{try {return await bridge({op:'get',path,scope:expected,lastLimitSeen});}catch {throw new Paused('The connected ChatGPT tab closed or navigated away. Click Connect, then resume.');}},refresh:async()=>{const r=await bridge({op:'context'});if (!r.ok) throw new Paused(r.error || 'Please sign in to ChatGPT again.');},cacheGet:key=>db.get('chats',key),cachePut:(key,value)=>db.put('chats',key,value),inventory:async s=>[...await db.cacheInventory(s.key),...await diskInventory()],diskRead,sense,write,report:engineReport,index,recover,hash:hashData,revisionHash,attachments:backupAttachments,libraryList:(source,expected)=>bridge({op:'libraryList',source,scope:expected,lastLimitSeen:job.lastLimitSeen || 0}),libraryDownload:downloadLibraryFile,libraryVerify:verifyLibraryFile,maintenance:maintenanceTurn,libraryLimit:e=>{limited(job.pace,e.retryAfter);recordLimit(job);},online:()=>navigator.onLine});
-  try {await engine.run();if(opts.passive && !job.schedule.suspended && ['complete','incomplete','indexed'].includes(job.status)){enterWatching(job);await db.put('jobs',scope.key,job);await report(job);}} finally {await localFiles.flush();await flushMaintenance();running=false;if(job && root)await libraryReport(job);update();}
-  }finally{starting=false;update();}
+  try {await engine.run();if(opts.passive && !job.schedule.suspended && ['complete','incomplete','indexed'].includes(job.status)){enterWatching(job);await db.put('jobs',scope.key,job);await report(job);}} finally {
+    try{await localFiles.flush();await flushMaintenance();if(job && root)await catalogWriter.report(job,root,true);}
+    finally{running=false;update();}
+  }
+  }finally{
+    starting=false;
+    if(!running && job && ['complete','incomplete','indexed','watching'].includes(job.status)){
+      if(handoff.target)handoff.idle();
+      else checkViewerSnapshot();
+    }
+    update();
+  }
 }
 function download(blob,name) {const url=URL.createObjectURL(blob),a=document.createElement('a');a.href=url;a.download=name;a.click();setTimeout(()=>URL.revokeObjectURL(url),60000);}
 function bind(id,handler) {$(id).addEventListener('click',()=>{if(installBusy)return;notice='';Promise.resolve().then(handler).catch(error);});}
@@ -437,6 +490,11 @@ async function passiveTick(){
 async function init() {
   await setupUpdates(document,chrome.runtime,VERSION,{db,isIdle:(own=false)=>canEdit&&!initializing&&!running&&(!starting||own)&&!detecting&&!connecting&&!passiveBusy&&job?.status!=='held',block:value=>{installBusy=value;starting=value;update();}});
   logPanel=new LogPanel(document,{download,onError:error});
+  bind('viewer-refresh',()=>{
+    if(handoff.busy || !handoff.target?.error || handoff.target.job!==job)return;
+    handoff.request(job,handoff.target.root,{idle:true});
+    update();
+  });
   libraryPanel=new LibraryPanel(document,{onError:error,retry:async id=>{if(running || !canEdit || initializing)return;await ensureLibraryJob();if(!retryLinkedFile(job,job.library.entries[id] || Object.values(job.fileLinks?.sources || {}).find(f=>f.sourceKey===id || f.id===id)))return;await db.put('jobs',scope.key,job);await report(job);update();await start(false,true);}});
   bind('library-deduplicate',deduplicateFiles);
   bind('library-scan',async()=>{await ensureLibraryJob();queueLibraryScan(job,Date.now(),true);await db.put('jobs',scope.key,job);await start(false,true);});
@@ -450,9 +508,9 @@ async function init() {
   bind('folder',async()=>{
     if(!scope)throw new Paused('Connect to ChatGPT first.');const next=await showDirectoryPicker(pickerOptions('backup')),previous=root || folder;
     beginDetection();try{
-    await resetLocalIndex();folder=next;root=null;rootDetection=null;backupInput=null;diskFiles=null;diskIndexEntries=null;
+    await resetLocalIndex();handoff.reset();folder=next;root=null;rootDetection=null;backupInput=null;diskFiles=null;diskIndexEntries=null;
     await folderReady();if(job&&(!previous||!await previous.isSameEntry(root))){for(const e of Object.values(job.entries))if(e.status==='saved'){e.localPreviouslySaved=true;e.status='pending';e.retryAt=0;}for(const f of fileReferences(job))if(f.status==='saved'){f.status='pending';f.retryAt=0;}job.status='ready';}
-    await detectLocalState();await buildLocalAttachmentIndex();update();
+    await detectLocalState();await buildLocalAttachmentIndex();handoff.request(job,root,{idle:true,checkOnly:true});update();
     }finally{endDetection();}
   });
   bind('attachment-library',async()=>{
@@ -488,6 +546,7 @@ async function init() {
   tabId=(await chrome.storage.session.get('exporterTabId')).exporterTabId;scope=await db.get('meta','lastScope');if (scope) {job=await db.get('jobs',scope.key);if(migrateLoadedJob(job))await db.put('jobs',scope.key,job);folder=await db.get('meta',`folder:${scope.key}`);attachmentLibrary=await db.get('meta',`attachmentLibrary:${scope.key}`) || null;locations=await db.get('meta',`localLocations:${scope.key}`) || [];backupInput=await db.get('meta',`backupInput:${scope.key}`) || null;}initializing=false;applyJobOptionsToUI();update();setInterval(update,1000);setInterval(passiveTick,60000);chrome.runtime.onMessage.addListener(msg=>{if(msg?.type==='passive-tick')void passiveTick();});
   if (job?.status==='running' || job?.status==='watching' && job.schedule?.enabled && !job.schedule.suspended) {try {running=true;const restoring=engine={stopped:false};if(restoring.stopped)throw new Paused('Paused by you.');await connect(scope.key);if(restoring.stopped)throw new Paused('Paused by you.');running=false;await start(true);} catch(e){if(job){job.status='paused';job.message=`Saved progress found. ${e.message}`;await db.put('jobs',scope.key,job);}}finally{running=false;update();}}
   else if (job?.status==='pausing' || job?.status==='held') {job.status='paused';job.message='The previous live hold/run is no longer in memory, but its exact queue/cursors are preserved. Click Connect, then resume; no scan reset is performed.';await db.put('jobs',scope.key,job);update();}
+  else checkViewerSnapshot();
 }
 void setupAppearance(document,{storage:chrome.storage.local,changes:chrome.storage.onChanged,cache:localStorage,onError:e=>console.warn('Appearance preferences:',e)});
 navigator.locks.request('english-exporter-dashboard',{ifAvailable:true},async lock=>{if(!lock){canEdit=false;update();$('message').textContent='Another exporter tab is already open. Continue there, or close it and reload this tab.';return;}await init();await new Promise(()=>{});}).catch(error);

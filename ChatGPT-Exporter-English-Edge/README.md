@@ -3,7 +3,9 @@
 # ChatGPT Exporter
 ### Your conversations. Your files. Kept close.
 
-**English Autopilot for Microsoft Edge · v2.4.26**
+**English Autopilot for Microsoft Edge · v2.4.27**
+
+If Viewer metadata falls behind, chats and files keep saving. Use **Refresh Viewer metadata** in **Backup overview** to rebuild the Viewer copy from the saved indexes. A failed transcript or checkpoint write still pauses the run so you can fix it and resume.
 
 In Library, turn on **Prioritize archives up to 125 MB** to include ZIP, RAR, 7z, TAR and common compressed variants from Library and chat attachments. Eligible archives get earlier file turns while chat scheduling and download cooldowns still apply.
 

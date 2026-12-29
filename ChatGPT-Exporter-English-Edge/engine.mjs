@@ -180,7 +180,7 @@ export class Engine {
   async discover(source) {
     this.job.message=`Discovering ${source.title || source.key} chats…`;await this.save();
     try {const data=await this.request(sourcePath(source));ingestPage(this.job,source,data);source.error=null;source.lastPageAt=this.now();await this.save();await this.io.index?.(this.job);}
-    catch (error) {if (error instanceof Paused || !(error instanceof RequestError) && !/discovery|Discovery|page|cursor|List ended|list format|identifier/i.test(error.message)) throw error;source.error=error.message;source.failures=(source.failures || 0)+1;source.retryAt=this.now()+60000*source.failures;this.event(`Discovery deferred (${source.title || source.key}): ${error.message}`);await this.save();}
+    catch (error) {if (error instanceof Paused || localStorageFailure(error) || !(error instanceof RequestError) && !/discovery|Discovery|page|cursor|List ended|list format|identifier/i.test(error.message)) throw error;source.error=error.message;source.failures=(source.failures || 0)+1;source.retryAt=this.now()+60000*source.failures;this.event(`Discovery deferred (${source.title || source.key}): ${error.message}`);await this.save();}
   }
   async checkRecentChats(){
     const s=ensureWatchSchedule(this.job,this.now());s.lastCheckAttemptAt=this.now();s.checkState='checking';this.job.phase='watch';
@@ -189,7 +189,7 @@ export class Engine {
       for(const source of recentWatchSources(this.job)){const data=await this.request(sourcePath(source));ingestPage(this.job,source,data);pages++;await this.save();}
       s.lastCheckAt=this.now();s.checkState='current';s.checkError=null;s.checkWaitUntil=0;successful=true;
       this.event(`Automatic recent-chat check: ${pages} metadata pages checked; ${Object.keys(this.job.entries).length-before} new chat links indexed.`);
-    }catch(e){if(e instanceof Paused)throw e;s.checkState='deferred';s.checkError=e.message;this.event(`Automatic recent-chat check deferred: ${e.message}`);}
+    }catch(e){if(e instanceof Paused || localStorageFailure(e))throw e;s.checkState='deferred';s.checkError=e.message;this.event(`Automatic recent-chat check deferred: ${e.message}`);}
     const activity=Object.keys(this.job.entries).length>before || Object.values(this.job.entries).filter(e=>e.status==='pending').length>pendingBefore;
       s.quietChecks=successful?(activity?0:Math.min(3,(s.quietChecks || 0)+1)):0;
       s.effectiveRecentIntervalMs=this.job.options.smartWatch===false?(s.recentIntervalMs || 300000):Math.min(1800000,(s.recentIntervalMs || 300000)*2**s.quietChecks);
@@ -256,7 +256,15 @@ export class Engine {
         if(this.job.schedule?.fullScanPending && !this.job.sources.some(s=>s.error || !s.done)){this.job.schedule.fullScanPending=false;this.job.schedule.lastScanAt=this.now();}
         Object.assign(awareness(this.job),{state:this.job.status,reason:this.job.message,waitUntil:0});this.event(this.job.message);this.io.changed?.(this.job);await this.save();await this.io.report(this.job);break;
       }
-    } catch (error) {this.job.status='paused';this.job.message=error instanceof Paused ? error.message : `Paused: ${error.message}. Resolve the issue and resume.`;Object.assign(awareness(this.job),{state:'paused',reason:this.job.message,waitUntil:0});this.event(this.job.message);this.io.changed?.(this.job);await this.save();}
+    } catch (error) {
+      this.job.status='paused';
+      const reason=String(error.message || error).replace(/[. ]+$/,'');
+      this.job.message=error instanceof Paused ? error.message : `Paused: ${reason}. Resolve the issue and resume.`;
+      Object.assign(awareness(this.job),{state:'paused',reason:this.job.message,waitUntil:0});
+      this.event(this.job.message);
+      this.io.changed?.(this.job);
+      await this.save();
+    }
     this.io.changed?.(this.job);
   }
 }

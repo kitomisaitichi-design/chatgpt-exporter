@@ -12,6 +12,10 @@
 <section class="panel progress" id="overview" aria-labelledby="overview-title">
 <div class="section-title"><div><span class="eyebrow">LIVE STATUS</span><h2 id="overview-title">Backup overview</h2></div><span id="state" class="badge" data-tone="neutral">Ready</span></div>
 <div class="status-message"><span class="status-dot" id="status-dot" data-tone="neutral" aria-hidden="true"></span><div><h3 id="status-heading">Ready when you are</h3><div id="message" role="status" aria-live="polite">Connect your account and choose a folder to begin.</div></div></div>
+<div id="viewer-warning" hidden>
+  <span role="status">Viewer metadata is out of date. Backups can continue. See Activity for details.</span>
+  <button type="button" id="viewer-refresh">Refresh Viewer metadata</button>
+</div>
 <div class="run-controls"><button id="start" class="primary">Start backup</button><button id="hold" disabled>Hold in place</button><button id="pause" class="stop-button" disabled>Stop run</button><button id="scan" class="quiet">Rescan chats</button></div>
 <div class="stats">
 <div class="stat"><span class="stat-label"><svg class="icon" aria-hidden="true"><use href="#icon-check"/></svg>Saved chats</span><strong id="saved">0</strong><small>Written to your backup</small></div>

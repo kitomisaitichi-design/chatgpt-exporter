@@ -8,6 +8,20 @@ export function conversationFiles(job,entry,map=libraryFileMap(job)){
   const seen=new Set();return [...(entry.attachments || []),...library].filter(f=>{const key=`${f.id}:${f.name}:${f.path || ''}`;if(seen.has(key))return false;seen.add(key);return true;});
 }
 export function viewerHandoff(job,index,files=libraryIndex(job)){return {schema:'chatgpt-exporter-viewer/v1',version:job.version,conversation_index:'conversation-index.json',library_index:'attachments/library-index.json',manual_downloads:'attachments/manual-downloads.html',viewer:'kitomisaitichi-design/chatgpt-viewer',source_layout:'native conversation JSON, selected-branch Markdown, relative attachment paths',entries:index.entries.map(e=>({id:e.id,json:e.json,markdown:e.markdown,attachments:e.attachments || conversationFiles(job,job.entries[e.id])})),library:files.entries};}
+export function handoffFromIndexes(index,files,scope){
+  if(!scope || index?.schema!=='chatgpt-conversation-index/v1' || index.scope!==scope ||
+     files?.schema!=='chatgpt-library-index/v1' || files.scope_key!==scope){
+    throw Error('The saved indexes do not both match the selected backup.');
+  }
+  // Retained attachments can have a name and a local path without a native ID.
+  if(!Array.isArray(index.entries) || !Array.isArray(files.entries) ||
+     (index.total!=null && index.total!==index.entries.length) ||
+     index.entries.some(e=>!e?.id || !Array.isArray(e.attachments)) ||
+     files.entries.some(e=>!e?.id && !(e?.name && (e.path || e.expected_path)))){
+    throw Error('A saved index is incomplete. Finish a backup to rebuild it.');
+  }
+  return viewerHandoff({version:index.version},index,files);
+}
 export function catalogHTML(job,manual=false,index=libraryIndex(job)){
   const entries=manual?index.entries.filter(f=>f.status!=='saved'):index.entries;
   const rows=entries.map(f=>`<tr><td>${escapeHTML(f.name)}<small>${escapeHTML(f.id)}</small><small>Backup path: ${escapeHTML(f.expected_path)}</small></td><td>${f.size===null?'Unknown':`${(f.size/1000000).toFixed(2)} MB`}</td><td>${escapeHTML(f.status)}${f.duplicate?.isAlias?'<small>Identical content · shares one saved copy</small>':''}${f.version_info?`<small>${escapeHTML(f.version_info.reason)}${f.version_info.preferredName?' · preferred: '+escapeHTML(f.version_info.preferredName):''}</small>`:''}${f.image_excluded?'<small>Image downloads switched off</small>':''}${f.error?`<small>${escapeHTML(f.error)}</small>`:''}</td><td>${f.status==='saved'&&f.path?`<a href="../${encodePath(f.path)}" download>Open saved file</a>`:`<a href="${escapeHTML(f.manual_url)}" target="_blank" rel="noopener">Open Library folder ↗</a>`}${f.conversation_urls.map((url,i)=>`<br><a href="${escapeHTML(url)}" target="_blank" rel="noopener">Source chat ${i+1} ↗</a>`).join('')}</td></tr>`).join('');

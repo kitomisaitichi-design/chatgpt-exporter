@@ -1,6 +1,6 @@
 import {isArchiveName} from './archive-downloads.mjs';
 
-export const VERSION = '2.4.26';
+export const VERSION = '2.4.27';
 // Persisted chat attachments can legitimately lack a native file ID or label.
 export const compareText = (a,b) => String(a ?? '').localeCompare(String(b ?? ''));
 export const ATTACHMENT_MAX_BYTES = 10 * 1024 * 1024;

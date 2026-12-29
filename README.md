@@ -16,7 +16,7 @@
 
 Automatically export available ChatGPT conversations as **native JSON and readable Markdown**. Back up eligible uploads, generated images and Library files; reuse verified local content; and keep backup queues, revisions and file references together in a folder you choose.
 
-**Latest release — v2.4.26.** In Library, turn on **Prioritize archives up to 125 MB** to include larger ZIP, RAR, 7z and TAR files from your Library and chat attachments. Eligible archives get earlier file turns with the existing chat schedule and cooldowns. [Release notes](release-notes/v2.4.26.md)
+**Latest release — v2.4.27.** Chats and files keep saving if Viewer metadata is slow or temporarily unavailable. A warning in **Backup overview** lets you refresh the Viewer copy without restarting the backup. [Release notes](release-notes/v2.4.27.md)
 
 ## Dashboard preview
 
@@ -113,7 +113,7 @@ Historical full integration fixtures used Viewer 1.1.6. A fresh end-to-end impor
 | attachments/library-catalog.html | Offline file browsing |
 | attachments/manual-downloads.html / .json | Large, unavailable and unfinished files |
 | export-report.json and portable-state.json | Progress, errors and portable queue/schedule |
-| viewer-handoff.json | Viewer metadata and linked paths |
+| viewer-handoff.json | Background copy of Viewer metadata and linked paths. **Refresh Viewer metadata** updates a stale copy. |
 
 The cached-chat ZIP contains transcripts and queue/index metadata. Compress the **whole backup folder** to include file binaries and Library catalogs.
 
